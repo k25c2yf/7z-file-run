@@ -25,12 +25,31 @@ if "%ARCH%"=="x86" (
     set OUT=7zboxgui64.exe
 )
 
+REM Both loader stubs are embedded so the GUI is a single portable EXE.
+if not exist "%~dp0loader32.exe" (
+    echo ERROR: %~dp0loader32.exe missing - run build_loader.bat x86 first
+    exit /b 1
+)
+if not exist "%~dp0loader64.exe" (
+    echo ERROR: %~dp0loader64.exe missing - run build_loader.bat x64 first
+    exit /b 1
+)
+
+echo 32 RCDATA "%~dp0loader32.exe" > "%~dp0gui_res.rc"
+echo 64 RCDATA "%~dp0loader64.exe" >> "%~dp0gui_res.rc"
+windres -O coff -o "%~dp0gui_res.o" "%~dp0gui_res.rc"
+if errorlevel 1 (
+    echo ERROR: windres failed
+    exit /b 1
+)
+
 echo Building %OUT% with %CC%...
-%CC% -O2 -s -mwindows -o "%~dp0%OUT%" "%~dp0gui.c" -lcomdlg32 -lshell32 -lgdi32 -luser32 -lole32
+%CC% -O2 -s -mwindows -o "%~dp0%OUT%" "%~dp0gui.c" "%~dp0gui_res.o" -lcomdlg32 -lshell32 -lgdi32 -luser32 -lole32
 if errorlevel 1 (
     echo ERROR: build failed
     exit /b 1
 )
+del "%~dp0gui_res.rc" "%~dp0gui_res.o"
 
 echo Built: %~dp0%OUT%
 dir "%~dp0%OUT%" | findstr "%OUT%"

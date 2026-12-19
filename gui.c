@@ -7,8 +7,12 @@
  * also makes headless testing easy.
  *
  * Build (host):  build_gui.bat [x64|x86]
- * Requires:      MinGW-w64; 7z.exe on PATH at pack time; loader32/64.exe
- *                next to this EXE for auto loader selection.
+ * Requires:      MinGW-w64; 7z.exe on PATH at pack time.
+ *
+ * Both loader stubs are embedded in this EXE as RCDATA (id 32 = 32-bit,
+ * id 64 = 64-bit; see build_gui.bat), so the GUI is a single portable EXE:
+ * the matching loader is extracted to a temp file at pack time and no
+ * loader32/64.exe has to sit next to it.
  */
 #ifdef _WIN32
 #define UNICODE
@@ -207,28 +211,34 @@ static void free_job_argv(int argc, char **argv) {
     free(argv);
 }
 
-/* ---- browse handlers ---- */
+/* ---- embedded loaders ---- */
 
-static void auto_loader_for(const wchar_t *main_exe_w) {
-    char maina[1024];
-    w2a(maina, sizeof maina, main_exe_w);
-    int m = pe_machine(maina);
-    if (m != 0x014c && m != 0x8664) return;
-
-    wchar_t self[MAX_PATH];
-    GetModuleFileNameW(NULL, self, MAX_PATH);
-    wchar_t *bs = wcsrchr(self, L'\\');
-    if (bs) bs[1] = 0;
-    wchar_t cand[MAX_PATH];
-    swprintf(cand, MAX_PATH, L"%s%s",
-             self, m == 0x014c ? L"loader32.exe" : L"loader64.exe");
-    DWORD fa = GetFileAttributesW(cand);
-    if (fa != INVALID_FILE_ATTRIBUTES && !(fa & FILE_ATTRIBUTE_DIRECTORY)) {
-        set_text(GetDlgItem(g_hMain, IDC_LOADER_EDIT), cand);
-        return;
-    }
-    set_status(L"loader32/64.exe not found next to this EXE - pick one manually.");
+/* Extract the embedded loader for the given PE machine (0x014c / 0x8664) to a
+ * temp file and return its path. The loaders are compiled into this EXE, so
+ * nothing external is needed. Returns 1 on success. */
+static int extract_embedded_loader(int machine, wchar_t *out, size_t outc) {
+    int id = (machine == 0x014c) ? 32 : (machine == 0x8664) ? 64 : 0;
+    if (!id) return 0;
+    HRSRC hr = FindResourceW(NULL, MAKEINTRESOURCEW(id), RT_RCDATA);
+    if (!hr) return 0;
+    HGLOBAL hg = LoadResource(NULL, hr);
+    DWORD sz = SizeofResource(NULL, hr);
+    void *p = hg ? LockResource(hg) : NULL;
+    if (!p || !sz) return 0;
+    wchar_t tmp[MAX_PATH];
+    GetTempPathW(MAX_PATH, tmp);
+    swprintf(out, outc, L"%ls7zbox_loader_%d.exe", tmp, id);
+    HANDLE hf = CreateFileW(out, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
+                             FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hf == INVALID_HANDLE_VALUE) return 0;
+    DWORD wr = 0;
+    WriteFile(hf, p, sz, &wr, NULL);
+    CloseHandle(hf);
+    if (wr != sz) { DeleteFileW(out); return 0; }
+    return 1;
 }
+
+/* ---- browse handlers ---- */
 
 static void auto_output_for(const wchar_t *main_exe_w) {
     wchar_t out[MAX_PATH];
@@ -251,7 +261,6 @@ static void browse_main_exe(void) {
     ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
     if (GetOpenFileNameW(&ofn)) {
         set_text(GetDlgItem(g_hMain, IDC_MAIN_EDIT), file);
-        auto_loader_for(file);
         auto_output_for(file);
     }
 }
@@ -295,20 +304,6 @@ static void browse_output(void) {
         set_text(GetDlgItem(g_hMain, IDC_OUT_EDIT), file);
 }
 
-static void browse_loader(void) {
-    wchar_t file[MAX_PATH] = L"";
-    OPENFILENAMEW ofn;
-    memset(&ofn, 0, sizeof ofn);
-    ofn.lStructSize = sizeof ofn;
-    ofn.hwndOwner = g_hMain;
-    ofn.lpstrFilter = L"Loader (*.exe)\0*.exe\0";
-    ofn.lpstrFile = file;
-    ofn.nMaxFile = MAX_PATH;
-    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
-    if (GetOpenFileNameW(&ofn))
-        set_text(GetDlgItem(g_hMain, IDC_LOADER_EDIT), file);
-}
-
 /* ---- pack / info handlers ---- */
 
 static char *dup_a(const wchar_t *w) {
@@ -318,20 +313,27 @@ static char *dup_a(const wchar_t *w) {
 }
 
 static void do_pack(void) {
-    wchar_t mainw[MAX_PATH], folderw[MAX_PATH], outw[MAX_PATH], loaderw[MAX_PATH];
+    wchar_t mainw[MAX_PATH], folderw[MAX_PATH], outw[MAX_PATH];
     get_text(GetDlgItem(g_hMain, IDC_MAIN_EDIT), mainw, MAX_PATH);
     get_text(GetDlgItem(g_hMain, IDC_FOLDER_EDIT), folderw, MAX_PATH);
     get_text(GetDlgItem(g_hMain, IDC_OUT_EDIT), outw, MAX_PATH);
-    get_text(GetDlgItem(g_hMain, IDC_LOADER_EDIT), loaderw, MAX_PATH);
 
     if (!mainw[0] || !folderw[0] || !outw[0]) {
         MessageBoxW(g_hMain, L"Please fill in: main EXE, folder, and output EXE.",
                     L"7zBox", MB_ICONWARNING);
         return;
     }
-    if (!loaderw[0]) {
-        MessageBoxW(g_hMain, L"No loader selected. Put loader32.exe / loader64.exe\n"
-                             L"next to this EXE, or pick one manually.",
+    /* Pick the embedded loader that matches the main EXE's bitness and write
+     * it to a temp file; the packer embeds that loader as the container's
+     * outer PE. No external loader32/64.exe is needed. */
+    char maina[1024];
+    w2a(maina, sizeof maina, mainw);
+    int machine = pe_machine(maina);
+    wchar_t loaderw[MAX_PATH];
+    if ((machine != 0x014c && machine != 0x8664) ||
+        !extract_embedded_loader(machine, loaderw, MAX_PATH)) {
+        MessageBoxW(g_hMain, L"Cannot read the main EXE, or this build has no\n"
+                             L"embedded loader for its bitness.",
                     L"7zBox", MB_ICONWARNING);
         return;
     }
@@ -406,43 +408,36 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                       96, 76, 440, 24, h, (HMENU)IDC_OUT_EDIT, g_hinst, NULL);
         CreateWindowW(L"BUTTON", L"Save as...", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
                       544, 76, 92, 24, h, (HMENU)IDC_OUT_BROWSE, g_hinst, NULL);
-        /* Row 4: loader */
-        CreateWindowW(L"STATIC", L"Loader:", WS_CHILD | WS_VISIBLE,
-                      12, 112, 80, 20, h, NULL, g_hinst, NULL);
-        CreateWindowW(L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL,
-                      96, 108, 440, 24, h, (HMENU)IDC_LOADER_EDIT, g_hinst, NULL);
-        CreateWindowW(L"BUTTON", L"Browse...", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-                      544, 108, 92, 24, h, (HMENU)IDC_LOADER_BRW, g_hinst, NULL);
-        /* Row 5: options */
+        /* Row 4: options (the loader is embedded, so there is no loader row) */
         CreateWindowW(L"BUTTON", L"ONRAM (zero disk footprint)",
                       WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
-                      96, 142, 220, 22, h, (HMENU)IDC_ONRAM, g_hinst, NULL);
+                      96, 110, 220, 22, h, (HMENU)IDC_ONRAM, g_hinst, NULL);
         CreateWindowW(L"BUTTON", L"Delete on exit",
                       WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
-                      324, 142, 140, 22, h, (HMENU)IDC_DELETE, g_hinst, NULL);
+                      324, 110, 140, 22, h, (HMENU)IDC_DELETE, g_hinst, NULL);
         CreateWindowW(L"STATIC", L"Level:", WS_CHILD | WS_VISIBLE,
-                      472, 144, 40, 20, h, NULL, g_hinst, NULL);
+                      472, 112, 40, 20, h, NULL, g_hinst, NULL);
         HWND lvl = CreateWindowW(L"COMBOBOX", L"",
                       WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL,
-                      512, 140, 64, 200, h, (HMENU)IDC_LEVEL, g_hinst, NULL);
+                      512, 108, 64, 200, h, (HMENU)IDC_LEVEL, g_hinst, NULL);
         for (int i = 0; i <= 9; i++) {
             char s[4];
             snprintf(s, sizeof s, "%d", i);
             SendMessageW(lvl, CB_ADDSTRING, 0, (LPARAM)s);
         }
         SendMessageW(lvl, CB_SETCURSEL, 7, 0);
-        /* Row 6: actions */
+        /* Row 5: actions */
         CreateWindowW(L"BUTTON", L"Pack", WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON,
-                      96, 172, 120, 28, h, (HMENU)IDC_PACK, g_hinst, NULL);
+                      96, 140, 120, 28, h, (HMENU)IDC_PACK, g_hinst, NULL);
         CreateWindowW(L"BUTTON", L"Info", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-                      228, 172, 90, 28, h, (HMENU)IDC_INFO, g_hinst, NULL);
+                      228, 140, 90, 28, h, (HMENU)IDC_INFO, g_hinst, NULL);
         CreateWindowW(L"STATIC", L"Ready.", WS_CHILD | WS_VISIBLE | SS_LEFT,
-                      332, 178, 300, 20, h, (HMENU)IDC_STATUS, g_hinst, NULL);
+                      332, 146, 300, 20, h, (HMENU)IDC_STATUS, g_hinst, NULL);
         /* Log */
         CreateWindowW(L"EDIT", L"",
                       WS_CHILD | WS_VISIBLE | WS_BORDER | ES_MULTILINE |
                       ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL,
-                      12, 208, 624, 288, h, (HMENU)IDC_LOG, g_hinst, NULL);
+                      12, 176, 624, 320, h, (HMENU)IDC_LOG, g_hinst, NULL);
         /* Apply font */
         {
             HWND c = GetWindow(h, GW_CHILD);
@@ -459,7 +454,6 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         case IDC_MAIN_BROWSE: browse_main_exe(); return 0;
         case IDC_FOLDER_BRW:  browse_folder();   return 0;
         case IDC_OUT_BROWSE:  browse_output();   return 0;
-        case IDC_LOADER_BRW:  browse_loader();   return 0;
         case IDC_PACK:        do_pack();         return 0;
         case IDC_INFO:        do_info();         return 0;
         }
@@ -545,15 +539,34 @@ int WINAPI WinMain(HINSTANCE hinst, HINSTANCE prev, LPSTR cmd, int show) {
     g_hinst = hinst;
 
     /* CLI pass-through: if arguments were given, behave like the 7zbox CLI
-     * (7zboxgui64.exe pack ... / info ...). Useful for scripting and tests. */
+     * (7zboxgui64.exe pack ... / info ...). For "pack" with no --loader, the
+     * embedded loader matching the main EXE's bitness is used, so the single
+     * EXE is fully self-contained from the command line too. */
     {
         int wargc = 0;
         LPWSTR *wargv = CommandLineToArgvW(GetCommandLineW(), &wargc);
         if (wargv && wargc > 1) {
-            char **argv = (char **)malloc(sizeof(char *) * (size_t)wargc);
+            int is_pack = (wargc > 1 && _wcsicmp(wargv[1], L"pack") == 0);
+            int has_loader = 0;
+            for (int i = 2; i < wargc; i++)
+                if (_wcsicmp(wargv[i], L"--loader") == 0) has_loader = 1;
+            wchar_t eldr[MAX_PATH];
+            eldr[0] = 0;
+            int extra = 0;
+            if (is_pack && !has_loader && wargc > 2) {
+                char ma[1024];
+                w2a(ma, sizeof ma, wargv[2]);
+                int mc = pe_machine(ma);
+                if (extract_embedded_loader(mc, eldr, MAX_PATH)) extra = 2;
+            }
+            char **argv = (char **)malloc(sizeof(char *) * (size_t)(wargc + extra));
             for (int i = 0; i < wargc; i++) argv[i] = dup_a(wargv[i]);
-            int rc = packer_main(wargc, argv);
-            for (int i = 0; i < wargc; i++) free(argv[i]);
+            if (extra) {
+                argv[wargc] = dup_a(L"--loader");
+                argv[wargc + 1] = dup_a(eldr);
+            }
+            int rc = packer_main(wargc + extra, argv);
+            for (int i = 0; i < wargc + extra; i++) free(argv[i]);
             free(argv);
             LocalFree(wargv);
             return rc;
