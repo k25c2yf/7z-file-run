@@ -79,8 +79,10 @@ SPEC.md            design specification
 
 - [LZMA SDK](https://www.7-zip.org/sdk.html) 26.06 (loader build)
 - [MinHook](https://github.com/TsudaKageyu/minhook) (vendored under `vfs/minhook`)
-- 7-Zip CLI (packer runtime)
+- 7-Zip CLI. The GUI embeds `7z.exe` and `7z.dll` from the 7-Zip 24.09 Windows build, so it packs without a separate 7-Zip install. The CLI packer still uses `7z.exe` on `PATH`.
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+7zBox itself is MIT — see [LICENSE](LICENSE).
+
+The bundled 7-Zip binaries are **not** MIT. `7z.dll` is mostly GNU LGPL 2.1 or later, with BSD-3, BSD-2, and unRAR-restricted portions; the other bundled 7-Zip files are GNU LGPL. Their copyright and license text is reproduced in [THIRD_PARTY_7ZIP.txt](THIRD_PARTY_7ZIP.txt), and the GUI shows the same text from its About button.

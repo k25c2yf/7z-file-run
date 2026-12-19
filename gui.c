@@ -50,6 +50,7 @@
 #define IDC_INFO        1013
 #define IDC_LOG         1014
 #define IDC_STATUS      1015
+#define IDC_ABOUT       1016
 
 #define WM_RUN_DONE (WM_APP + 1)
 
@@ -401,6 +402,28 @@ static void do_pack(void) {
     run_async(0, k, argv);
 }
 
+/* Show the bundled 7-Zip license (RCDATA id 73). Binary redistribution of
+ * 7-Zip must reproduce this text; embedding it keeps the single EXE compliant
+ * on its own. */
+static void show_about(void) {
+    HRSRC hr = FindResourceW(NULL, MAKEINTRESOURCEW(73), RT_RCDATA);
+    HGLOBAL hg = hr ? LoadResource(NULL, hr) : NULL;
+    DWORD sz = hr ? SizeofResource(NULL, hr) : 0;
+    const char *p = (hg && sz) ? (const char *)LockResource(hg) : NULL;
+    if (!p) {
+        MessageBoxW(g_hMain, L"7-Zip license text is not embedded in this build.",
+                    L"7zBox", MB_ICONWARNING);
+        return;
+    }
+    int n = MultiByteToWideChar(CP_UTF8, 0, p, (int)sz, NULL, 0);
+    wchar_t *w = (wchar_t *)malloc(((size_t)n + 1) * sizeof(wchar_t));
+    if (!w) return;
+    MultiByteToWideChar(CP_UTF8, 0, p, (int)sz, w, n);
+    w[n] = 0;
+    MessageBoxW(g_hMain, w, L"7zBox - bundled 7-Zip license", MB_OK);
+    free(w);
+}
+
 static void do_info(void) {
     wchar_t outw[MAX_PATH];
     get_text(GetDlgItem(g_hMain, IDC_OUT_EDIT), outw, MAX_PATH);
@@ -465,13 +488,15 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                       96, 140, 120, 28, h, (HMENU)IDC_PACK, g_hinst, NULL);
         CreateWindowW(L"BUTTON", L"Info", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
                       228, 140, 90, 28, h, (HMENU)IDC_INFO, g_hinst, NULL);
+        CreateWindowW(L"BUTTON", L"About / 7-Zip license", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+                      328, 140, 170, 28, h, (HMENU)IDC_ABOUT, g_hinst, NULL);
         CreateWindowW(L"STATIC", L"Ready.", WS_CHILD | WS_VISIBLE | SS_LEFT,
-                      332, 146, 300, 20, h, (HMENU)IDC_STATUS, g_hinst, NULL);
+                      12, 174, 624, 18, h, (HMENU)IDC_STATUS, g_hinst, NULL);
         /* Log */
         CreateWindowW(L"EDIT", L"",
                       WS_CHILD | WS_VISIBLE | WS_BORDER | ES_MULTILINE |
                       ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL,
-                      12, 176, 624, 320, h, (HMENU)IDC_LOG, g_hinst, NULL);
+                      12, 196, 624, 300, h, (HMENU)IDC_LOG, g_hinst, NULL);
         /* Apply font */
         {
             HWND c = GetWindow(h, GW_CHILD);
@@ -490,6 +515,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         case IDC_OUT_BROWSE:  browse_output();   return 0;
         case IDC_PACK:        do_pack();         return 0;
         case IDC_INFO:        do_info();         return 0;
+        case IDC_ABOUT:       show_about();      return 0;
         }
         return 0;
     }

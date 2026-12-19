@@ -51,6 +51,11 @@ echo 32 RCDATA "%SRC%loader32.exe" > "%~dp0gui_res.rc"
 echo 64 RCDATA "%SRC%loader64.exe" >> "%~dp0gui_res.rc"
 echo 71 RCDATA "%SZ%/7z.exe" >> "%~dp0gui_res.rc"
 echo 72 RCDATA "%SZ%/7z.dll" >> "%~dp0gui_res.rc"
+if not exist "%~dp0THIRD_PARTY_7ZIP.txt" (
+    echo ERROR: %~dp0THIRD_PARTY_7ZIP.txt missing
+    exit /b 1
+)
+echo 73 RCDATA "%SRC%THIRD_PARTY_7ZIP.txt" >> "%~dp0gui_res.rc"
 windres -O coff -o "%~dp0gui_res.o" "%~dp0gui_res.rc"
 if errorlevel 1 (
     echo ERROR: windres failed

@@ -66,8 +66,10 @@ SPEC.md            設計規格書
 
 - [LZMA SDK](https://www.7-zip.org/sdk.html) 26.06（編譯 loader 用）
 - [MinHook](https://github.com/TsudaKageyu/minhook)（vendored 喺 `vfs/minhook`）
-- 7-Zip CLI（packer 執行時需要）
+- 7-Zip CLI。GUI 嵌入咗 7-Zip 24.09 Windows 版的 `7z.exe` 同 `7z.dll`，唔使另外裝 7-Zip 都 pack 到。CLI packer 仍然用 `PATH` 上的 `7z.exe`。
 
 ## 授權
 
-MIT ——見 [LICENSE](LICENSE)。
+7zBox 本身係 MIT ——見 [LICENSE](LICENSE)。
+
+嵌入的 7-Zip 二進位檔**唔係** MIT。`7z.dll` 大部係 GNU LGPL 2.1 或之後版本，另有 BSD-3、BSD-2 同 unRAR 限制部分；其他嵌入的 7-Zip 檔案係 GNU LGPL。著作權同授權原文放喺 [THIRD_PARTY_7ZIP.txt](THIRD_PARTY_7ZIP.txt)，GUI 的 About 撥鈕亦顯示同一份內容。
