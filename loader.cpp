@@ -273,6 +273,8 @@ static bool RemoveDirectoryRecursive(const wchar_t *path) {
 }
 
 // ---- create directory recursively ----
+// Returns false when the final directory does not exist afterwards, so the
+// caller can fall back to a writable location when exeDir is read-only.
 static bool CreateDirectoryRecursive(const wchar_t *path) {
   wchar_t buf[MAX_PATH * 2];
   wcsncpy(buf, path, MAX_PATH * 2);
@@ -284,7 +286,19 @@ static bool CreateDirectoryRecursive(const wchar_t *path) {
     }
   }
   CreateDirectoryW(buf, NULL);
-  return true;
+  DWORD a = GetFileAttributesW(buf);
+  return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+// ---- writable fallback root when exeDir is read-only (e.g. Program Files) ----
+// %LOCALAPPDATA%\7zBox\<stem>  (falls back to %TEMP%\7zBox\<stem>).
+static void FallbackRoot(const wchar_t *stem, wchar_t *out, size_t outc) {
+  wchar_t base[MAX_PATH];
+  DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", base, MAX_PATH);
+  if (n == 0 || n >= MAX_PATH) GetTempPathW(MAX_PATH, base);
+  size_t bl = wcslen(base);
+  while (bl > 0 && (base[bl - 1] == L'\\' || base[bl - 1] == L'/')) base[--bl] = 0;
+  swprintf(out, outc, L"%ls\\7zBox\\%ls", base, stem);
 }
 
 // ---- Mirror extracted loose files from dataDir into exeDir ----
@@ -340,9 +354,27 @@ int main(int argc, char *argv[])
     wcsncpy(exeStem, exePath, MAX_PATH);
   }
 
-  // Data directory: <exeDir>\<exeStem>_data
+  // Data directory: <exeDir>\<exeStem>_data. When exeDir is read-only (e.g. the
+  // container sits in Program Files) the directory cannot be created there, so
+  // fall back to %LOCALAPPDATA%\7zBox\<stem>\data. The fallback is decided once
+  // and reused on later runs, so the extract-once marker stays valid.
   wchar_t dataDir[MAX_PATH * 2];
   swprintf(dataDir, MAX_PATH * 2, L"%ls\\%ls_data", exeDir, exeStem);
+  wchar_t fbRoot[MAX_PATH * 2];
+  FallbackRoot(exeStem, fbRoot, MAX_PATH * 2);
+  bool dataDirFallback = false;
+  if (GetFileAttributesW(dataDir) == INVALID_FILE_ATTRIBUTES) {
+    wchar_t probe[MAX_PATH * 2];
+    swprintf(probe, MAX_PATH * 2, L"%ls\\.7zbox_probe", exeDir);
+    HANDLE hp = CreateFileW(probe, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
+                             FILE_ATTRIBUTE_NORMAL | FILE_FLAG_DELETE_ON_CLOSE, NULL);
+    if (hp == INVALID_HANDLE_VALUE) {
+      dataDirFallback = true;
+      swprintf(dataDir, MAX_PATH * 2, L"%ls\\data", fbRoot);
+    } else {
+      CloseHandle(hp);
+    }
+  }
 
   // Open own file for reading
   FILE *f = _wfopen(exePath, L"rb");
@@ -419,8 +451,17 @@ int main(int argc, char *argv[])
   bool needExtract = onram || (attr == INVALID_FILE_ATTRIBUTES);
 
   if (needExtract) {
-    // Create data directory (disk mode only; ONRAM keeps nothing on disk)
-    if (!onram) CreateDirectoryRecursive(dataDir);
+    // Create data directory (disk mode only; ONRAM keeps nothing on disk).
+    // If the chosen location is not writable, fall back to the per-user dir.
+    if (!onram && !CreateDirectoryRecursive(dataDir)) {
+      dataDirFallback = true;
+      swprintf(dataDir, MAX_PATH * 2, L"%ls\\data", fbRoot);
+      if (!CreateDirectoryRecursive(dataDir)) {
+        fwprintf(stderr, L"7zBox loader: cannot create data directory %s\n", dataDir);
+        free(buf); fclose(f);
+        return 1;
+      }
+    }
 
     // Seek to archive offset
     _fseeki64(f, (Int64)aoff, SEEK_SET);
@@ -515,9 +556,21 @@ int main(int argc, char *argv[])
         if (wcscmp(nameWide, MAIN_EXE_NAME) == 0) {
           // ONRAM writes the main program straight into exeDir (it must be a real
           // file to launch, and its module dir has to be exeDir so the engine
-          // resolves .arc and saves there). No data directory is created.
+          // resolves .arc and saves there). No data directory is created. When
+          // exeDir is read-only it is moved to the fallback dir before launch.
+          // Read-only exeDir: write the main program straight into the fallback
+          // dir; there is no later move because ONRAM never creates dataDir.
           wchar_t mp[MAX_PATH * 2];
-          swprintf(mp, MAX_PATH * 2, L"%ls\\%ls", exeDir, MAIN_EXE_NAME);
+          if (dataDirFallback) {
+            wchar_t ad[MAX_PATH * 2];
+            swprintf(ad, MAX_PATH * 2, L"%ls\\app", fbRoot);
+            if (!CreateDirectoryRecursive(ad)) {
+              outRef.Release(); free(ramBlob); free(buf); fclose(f); return 1;
+            }
+            swprintf(mp, MAX_PATH * 2, L"%ls\\app\\%ls", fbRoot, MAIN_EXE_NAME);
+          } else {
+            swprintf(mp, MAX_PATH * 2, L"%ls\\%ls", exeDir, MAIN_EXE_NAME);
+          }
           FILE *mf = _wfopen(mp, L"wb");
           if (!mf) { outRef.Release(); free(ramBlob); free(buf); fclose(f); return 1; }
           fwrite(out->data(), 1, (size_t)fsz, mf);
@@ -637,17 +690,43 @@ int main(int argc, char *argv[])
   // Enigma Virtual Box layout (e.g. unmei_UTF8_CHS_TEST.exe).
   // ONRAM serves everything from memory, so it publishes no data directory;
   // the hook then mirrors save directories from the in-memory file table.
+  // Where the main program is launched from. Normally exeDir, so the app's
+  // module directory is the container's directory (the BGI/Ethornell engine
+  // resolves .arc archives and saves relative to the module dir). When exeDir is
+  // read-only the main program cannot be written there, so it is launched from
+  // the per-user fallback dir instead; ZBOX_EXEDIR follows that choice so the
+  // hook redirects packed files and mirrors save folders there too.
+  wchar_t runDir[MAX_PATH * 2];
+  wcsncpy(runDir, exeDir, MAX_PATH * 2);
+  if (dataDirFallback) {
+    swprintf(runDir, MAX_PATH * 2, L"%ls\\app", fbRoot);
+    if (!CreateDirectoryRecursive(runDir)) {
+      fwprintf(stderr, L"7zBox loader: cannot create fallback dir %s\n", runDir);
+      return 1;
+    }
+  }
+
   if (!onram) SetEnvironmentVariableW(L"ZBOX_DATADIR", dataDir);
-  SetEnvironmentVariableW(L"ZBOX_EXEDIR", exeDir);
+  SetEnvironmentVariableW(L"ZBOX_EXEDIR", runDir);
+  // Read-only exeDir: new files cannot land next to the container, so point the
+  // hook at a writable save dir. It mirrors save folders there and redirects
+  // writes (and later reads of those files) to it.
+  wchar_t saveDir[MAX_PATH * 2];
+  saveDir[0] = 0;
+  if (dataDirFallback) {
+    swprintf(saveDir, MAX_PATH * 2, L"%ls\\saves", fbRoot);
+    if (CreateDirectoryRecursive(saveDir))
+      SetEnvironmentVariableW(L"ZBOX_SAVEDIR", saveDir);
+  }
   wchar_t mainExePath[MAX_PATH * 2];
-  swprintf(mainExePath, MAX_PATH * 2, L"%ls\\%ls", exeDir, MAIN_EXE_NAME);
+  swprintf(mainExePath, MAX_PATH * 2, L"%ls\\%ls", runDir, MAIN_EXE_NAME);
   if (!onram) {
-    // Disk mode extracts the main program into dataDir; copy it to exeDir so its
-    // module directory is exeDir. ONRAM already wrote it straight into exeDir.
+    // Disk mode extracts the main program into dataDir; copy it to runDir so its
+    // module directory is runDir.
     wchar_t srcMain[MAX_PATH * 2];
     swprintf(srcMain, MAX_PATH * 2, L"%ls\\%ls", dataDir, MAIN_EXE_NAME);
     if (!CopyFileW(srcMain, mainExePath, FALSE)) {
-      fwprintf(stderr, L"7zBox loader: copy main exe to exeDir failed (error=%lu)\n", GetLastError());
+      fwprintf(stderr, L"7zBox loader: copy main exe failed (error=%lu)\n", GetLastError());
       if (deleteOnExit) RemoveDirectoryRecursive(dataDir);
       return 1;
     }
@@ -680,9 +759,9 @@ int main(int argc, char *argv[])
   STARTUPINFOW si = { sizeof(si) };
   PROCESS_INFORMATION pi = { 0 };
 
-  // Working directory = exeDir, so anything the app creates with a relative path
-  // (and, via the VFS hook, the external .arc and saves) lands next to the
-  // container EXE. The app's own module dir stays dataDir.
+  // Working directory = runDir (exeDir, or the per-user fallback when exeDir is
+  // read-only), so anything the app creates with a relative path lands next to
+  // the launched program. The app's own module dir is runDir too.
   si.lpDesktop = NULL;
 
   // The VFS hook DLL is embedded in this loader as RT_RCDATA (id 1), so no DLL
@@ -721,7 +800,7 @@ int main(int argc, char *argv[])
       FALSE,             // inherit handles
       haveHook ? CREATE_SUSPENDED : 0,  // suspend so we can inject before it runs
       NULL,              // environment
-      exeDir,            // working directory (container EXE's dir, not dataDir)
+      runDir,            // working directory (exeDir, or fallback when read-only)
       &si,               // startup info
       &pi);              // process information
 
@@ -767,12 +846,13 @@ int main(int argc, char *argv[])
   // Remove the ONRAM payload (the app has exited, so it is no longer mapped).
   if (onram && ramPath[0]) DeleteFileW(ramPath);
 
-  // The main program in exeDir is only a launch file: ONRAM writes it there
+  // The main program in runDir is only a launch file: ONRAM writes it there
   // directly, disk mode copies it there so the engine's module-dir lookups
-  // (.arc files, saves) resolve against exeDir. The app has exited, so remove
-  // it whenever it is temporary: ONRAM always, disk mode with delete-on-exit
-  // (otherwise exeDir keeps a stale __7zbox_main.exe behind).
-  if (onram || deleteOnExit) DeleteFileW(mainExePath);
+  // (.arc files, saves) resolve against runDir. The app has exited, so remove
+  // it whenever it is temporary: ONRAM always, disk mode with delete-on-exit,
+  // and always when it lives in the per-user fallback dir (otherwise a stale
+  // __7zbox_main.exe is left behind in exeDir or %LOCALAPPDATA%).
+  if (onram || deleteOnExit || dataDirFallback) DeleteFileW(mainExePath);
 
   return (int)exitCode;
 

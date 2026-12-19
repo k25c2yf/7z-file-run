@@ -26,6 +26,12 @@ static wchar_t g_dataDir[MAX_PATH];
 static wchar_t g_exeDir[MAX_PATH];
 static size_t g_exeLen = 0;
 
+/* When exeDir is read-only the loader sets ZBOX_SAVEDIR. New files and the
+ * mirrored save folders then go there instead of exeDir; reads of those paths
+ * are redirected back so the app still finds what it wrote. */
+static wchar_t g_saveDir[MAX_PATH];
+static size_t g_saveLen = 0;
+
 /* ONRAM: packed files served from memory instead of dataDir. */
 #define ONRAM_MAX 4096
 typedef struct { wchar_t *name; unsigned char *data; unsigned long long size; } RAMFILE;
@@ -103,6 +109,23 @@ static int redir(const wchar_t *in, wchar_t *out, size_t outc) {
     return 1;
 }
 
+/* exeDir\<rel> -> saveDir\<rel>, but only when that file already exists in the
+ * save dir (something the app created earlier). Packed files stay served from
+ * dataDir; this only recovers writes that could not land in a read-only exeDir. */
+static int redir_save(const wchar_t *in, wchar_t *out, size_t outc) {
+    if (!in || g_saveLen == 0 || g_exeLen == 0) return 0;
+    size_t n = wcslen(in);
+    if (n < g_exeLen || _wcsnicmp(in, g_exeDir, g_exeLen) != 0) return 0;
+    if (in[g_exeLen] != L'\\' && in[g_exeLen] != L'/') return 0;
+    wsprintfW(out, L"%s%s", g_saveDir, in + g_exeLen);
+    (void)outc;
+    WIN32_FIND_DATAW fd;
+    HANDLE hf = FindFirstFileW(out, &fd);
+    if (hf == INVALID_HANDLE_VALUE) return 0;
+    FindClose(hf);
+    return 1;
+}
+
 /* The app runs from exeDir. A file that exists in dataDir (a packed loose file)
  * is served from dataDir; anything exeDir already has (.arc, saves) or that
  * dataDir lacks is left in exeDir. Real_GetFileAttributesW bypasses the hook. */
@@ -110,6 +133,12 @@ typedef DWORD (WINAPI *PFN_GetFileAttributesW)(LPCWSTR);
 static PFN_GetFileAttributesW Real_GetFileAttributesW = NULL;
 static int should_redirect(const wchar_t *in, wchar_t *out, size_t outc) {
     wchar_t alt[MAX_PATH * 2];
+    /* A file the app previously saved into the fallback save dir wins over the
+     * packed original, so edits persist across runs. */
+    if (redir_save(in, alt, MAX_PATH * 2)) {
+        wcsncpy(out, alt, outc); out[outc - 1] = 0;
+        return 1;
+    }
     if (!redir(in, alt, MAX_PATH * 2)) return 0;
     /* Existence probe via FindFirstFileW, not the hooked GetFileAttributesW,
      * whose trampoline mis-reports inside this process. */
@@ -225,7 +254,26 @@ static HANDLE WINAPI Hook_CreateFileW(LPCWSTR name, DWORD access, DWORD share, L
     }
     wchar_t alt[MAX_PATH * 2];
     if (name && should_redirect(name, alt, MAX_PATH * 2)) name = alt;
-    return Real_CreateFileW(name, access, share, sa, disp, flags, templ);
+    HANDLE h = Real_CreateFileW(name, access, share, sa, disp, flags, templ);
+    /* exeDir read-only: a create/write that fails is retried under the save dir,
+     * so the app's new files still land somewhere writable and are found again
+     * on the next run (redir_save). */
+    if (h == INVALID_HANDLE_VALUE && g_saveLen && name &&
+        (disp == CREATE_ALWAYS || disp == CREATE_NEW || disp == OPEN_ALWAYS) &&
+        (access & (GENERIC_WRITE | FILE_APPEND_DATA))) {
+        size_t n = wcslen(name);
+        if (n > g_exeLen && _wcsnicmp(name, g_exeDir, g_exeLen) == 0 &&
+            (name[g_exeLen] == L'\\' || name[g_exeLen] == L'/')) {
+            wchar_t sp[MAX_PATH * 2];
+            wsprintfW(sp, L"%s%s", g_saveDir, name + g_exeLen);
+            wchar_t parent[MAX_PATH * 2];
+            wcsncpy(parent, sp, MAX_PATH * 2 - 1); parent[MAX_PATH * 2 - 1] = 0;
+            wchar_t *ps = wcsrchr(parent, L'\\');
+            if (ps) { *ps = 0; CreateDirectoryW(parent, NULL); }
+            h = Real_CreateFileW(sp, access, share, sa, disp, flags, templ);
+        }
+    }
+    return h;
 }
 
 /* ---------------- CreateFileA (ANSI) ---------------- */
@@ -468,10 +516,14 @@ static void mirror_dirs(const wchar_t *src, const wchar_t *dst) {
 static void install(void) {
     GetEnvironmentVariableW(L"ZBOX_DATADIR", g_dataDir, MAX_PATH);
     GetEnvironmentVariableW(L"ZBOX_EXEDIR", g_exeDir, MAX_PATH);
-    trim_slash(g_dataDir); trim_slash(g_exeDir);
+    GetEnvironmentVariableW(L"ZBOX_SAVEDIR", g_saveDir, MAX_PATH);
+    trim_slash(g_dataDir); trim_slash(g_exeDir); trim_slash(g_saveDir);
     g_exeLen = wcslen(g_exeDir);
+    g_saveLen = wcslen(g_saveDir);
     g_onram = load_onram();
-    if (g_exeLen && g_dataDir[0]) mirror_dirs(g_dataDir, g_exeDir);
+    /* Save folders are mirrored into the save dir when exeDir is read-only,
+     * otherwise into exeDir as before. */
+    if (g_exeLen && g_dataDir[0]) mirror_dirs(g_dataDir, g_saveLen ? g_saveDir : g_exeDir);
     /* ONRAM keeps files in memory, so mirror their parent directories into exeDir
      * as empty folders; otherwise a new file written into one fails ("disk full"). */
     if (g_onram && g_exeLen) {
