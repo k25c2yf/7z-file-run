@@ -767,10 +767,12 @@ int main(int argc, char *argv[])
   // Remove the ONRAM payload (the app has exited, so it is no longer mapped).
   if (onram && ramPath[0]) DeleteFileW(ramPath);
 
-  // ONRAM: the main program was only a launch file in exeDir. The app has
-  // exited, so remove it and leave exeDir holding just the external .arc and
-  // the user's saves.
-  if (onram) DeleteFileW(mainExePath);
+  // The main program in exeDir is only a launch file: ONRAM writes it there
+  // directly, disk mode copies it there so the engine's module-dir lookups
+  // (.arc files, saves) resolve against exeDir. The app has exited, so remove
+  // it whenever it is temporary: ONRAM always, disk mode with delete-on-exit
+  // (otherwise exeDir keeps a stale __7zbox_main.exe behind).
+  if (onram || deleteOnExit) DeleteFileW(mainExePath);
 
   return (int)exitCode;
 

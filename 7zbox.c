@@ -65,6 +65,36 @@ static void make_unique_path(char *out, size_t n, const char *tmpdir, const char
 }
 static int copy_file_to(const char *src, const char *dst) { return CopyFileA(src, dst, FALSE) ? 0 : -1; }
 static void del_file(const char *p) { DeleteFileA(p); }
+/* Run 7z.exe directly (no cmd.exe shell): avoids a console-window flash when
+ * the packer runs inside the GUI (a process with no console), and avoids
+ * shell quoting issues. 7z's own output is discarded, as with ">nul". */
+static int run_7z(const char *folder, int level, const char *arcp) {
+    char cmdline[4096];
+    snprintf(cmdline, sizeof cmdline,
+             "7z.exe a -t7z -ms=off -mx=%d \"%s\" .", level, arcp);
+    HANDLE nul = CreateFileA("NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                             NULL, OPEN_EXISTING, 0, NULL);
+    STARTUPINFOA si;
+    memset(&si, 0, sizeof si);
+    si.cb = sizeof si;
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+    si.hStdOutput = (nul != INVALID_HANDLE_VALUE) ? nul : GetStdHandle(STD_OUTPUT_HANDLE);
+    si.hStdError = (nul != INVALID_HANDLE_VALUE) ? nul : GetStdHandle(STD_ERROR_HANDLE);
+    PROCESS_INFORMATION pi;
+    if (!CreateProcessA(NULL, cmdline, NULL, NULL, TRUE, CREATE_NO_WINDOW,
+                        NULL, folder, &si, &pi)) {
+        if (nul != INVALID_HANDLE_VALUE) CloseHandle(nul);
+        return -1;
+    }
+    WaitForSingleObject(pi.hProcess, INFINITE);
+    DWORD rc = 1;
+    GetExitCodeProcess(pi.hProcess, &rc);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    if (nul != INVALID_HANDLE_VALUE) CloseHandle(nul);
+    return (int)rc;
+}
 #else
 static void get_temp_dir(char *out, size_t n) { snprintf(out, n, "/tmp/"); }
 static void make_unique_path(char *out, size_t n, const char *tmpdir, const char *prefix) {
@@ -450,7 +480,9 @@ static int cmd_pack(int argc, char **argv) {
     char arcp[1024];
     make_unique_path(arcp, sizeof arcp, tmpdir, "7zbox_arc_");
     strncat(arcp, ".7z", sizeof arcp - strlen(arcp) - 1);   /* 7z appends .7z itself */
+#ifndef _WIN32
     char cmd[4096];
+#endif
 
     /* stage main exe into the folder as __7zbox_main.exe */
     char staged[1024];
@@ -470,16 +502,16 @@ static int cmd_pack(int argc, char **argv) {
     }
 
 #ifdef _WIN32
-    snprintf(cmd, sizeof cmd,
-             "cd /d \"%s\" && 7z a -t7z -ms=off -mx=%d \"%s\" . >nul",
-             folder, level, arcp);
+    int rc = run_7z(folder, level, arcp);
+    if (getenv("ZBOX_DEBUG")) fprintf(stderr, "7z folder=[%s] level=%d arc=[%s] rc=%d\n",
+                                      folder, level, arcp, rc);
 #else
     snprintf(cmd, sizeof cmd,
              "cd \"%s\" && 7z a -t7z -ms=off -mx=%d \"%s\" . >/dev/null",
              folder, level, arcp);
-#endif
     int rc = system(cmd);
     if (getenv("ZBOX_DEBUG")) fprintf(stderr, "cmd=[%s] rc=%d\n", cmd, rc);
+#endif
     del_file(staged);
     if (rc != 0) { fprintf(stderr, "7z archive failed\n"); return 1; }
 
