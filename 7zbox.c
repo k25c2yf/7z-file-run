@@ -68,10 +68,19 @@ static void del_file(const char *p) { DeleteFileA(p); }
 /* Run 7z.exe directly (no cmd.exe shell): avoids a console-window flash when
  * the packer runs inside the GUI (a process with no console), and avoids
  * shell quoting issues. 7z's own output is discarded, as with ">nul". */
+/* Optional: a directory holding a private 7z.exe + 7z.dll (set by the GUI,
+ * which carries its own embedded copy). When set, that 7z.exe is used instead
+ * of whatever 7z.exe is on PATH, so no 7-Zip install is required. */
+static char g_7z_dir[MAX_PATH];
 static int run_7z(const char *folder, int level, const char *arcp) {
+    char exe[MAX_PATH];
+    if (g_7z_dir[0])
+        snprintf(exe, sizeof exe, "%s\\7z.exe", g_7z_dir);
+    else
+        snprintf(exe, sizeof exe, "7z.exe");
     char cmdline[4096];
     snprintf(cmdline, sizeof cmdline,
-             "7z.exe a -t7z -ms=off -mx=%d \"%s\" .", level, arcp);
+             "\"%s\" a -t7z -ms=off -mx=%d \"%s\" .", exe, level, arcp);
     HANDLE nul = CreateFileA("NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
                              NULL, OPEN_EXISTING, 0, NULL);
     STARTUPINFOA si;

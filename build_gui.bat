@@ -35,8 +35,22 @@ if not exist "%~dp0loader64.exe" (
     exit /b 1
 )
 
-echo 32 RCDATA "%~dp0loader32.exe" > "%~dp0gui_res.rc"
-echo 64 RCDATA "%~dp0loader64.exe" >> "%~dp0gui_res.rc"
+REM Bundle a private 7-Zip (7z.exe + 7z.dll) so no install is needed.
+set "SEVENZ=%ProgramFiles%\7-Zip"
+if not exist "%SEVENZ%\7z.exe" (
+    echo ERROR: %SEVENZ%\7z.exe not found - install 7-Zip to build the GUI
+    exit /b 1
+)
+
+REM windres treats backslash as an escape, so the .rc uses forward slashes.
+set "SRC=%~dp0"
+set "SRC=%SRC:\=/%"
+set "SZ=%SEVENZ%"
+set "SZ=%SZ:\=/%"
+echo 32 RCDATA "%SRC%loader32.exe" > "%~dp0gui_res.rc"
+echo 64 RCDATA "%SRC%loader64.exe" >> "%~dp0gui_res.rc"
+echo 71 RCDATA "%SZ%/7z.exe" >> "%~dp0gui_res.rc"
+echo 72 RCDATA "%SZ%/7z.dll" >> "%~dp0gui_res.rc"
 windres -O coff -o "%~dp0gui_res.o" "%~dp0gui_res.rc"
 if errorlevel 1 (
     echo ERROR: windres failed

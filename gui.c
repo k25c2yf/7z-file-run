@@ -238,6 +238,40 @@ static int extract_embedded_loader(int machine, wchar_t *out, size_t outc) {
     return 1;
 }
 
+/* Extract an embedded RCDATA resource to an exact path. Returns 1 on success. */
+static int extract_rcdata_to(int id, const wchar_t *path) {
+    HRSRC hr = FindResourceW(NULL, MAKEINTRESOURCEW(id), RT_RCDATA);
+    if (!hr) return 0;
+    HGLOBAL hg = LoadResource(NULL, hr);
+    DWORD sz = SizeofResource(NULL, hr);
+    void *p = hg ? LockResource(hg) : NULL;
+    if (!p || !sz) return 0;
+    HANDLE hf = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
+                             FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hf == INVALID_HANDLE_VALUE) return 0;
+    DWORD wr = 0;
+    WriteFile(hf, p, sz, &wr, NULL);
+    CloseHandle(hf);
+    if (wr != sz) { DeleteFileW(path); return 0; }
+    return 1;
+}
+
+/* Unpack the embedded 7-Zip (7z.exe + 7z.dll) into a temp dir and point the
+ * packer at it, so packing works with no 7-Zip installation. 7z.exe loads
+ * 7z.dll from its own directory, so the two must stay together. */
+static void setup_embedded_7z(void) {
+    wchar_t tmp[MAX_PATH];
+    GetTempPathW(MAX_PATH, tmp);
+    wchar_t dir[MAX_PATH];
+    swprintf(dir, MAX_PATH, L"%ls7zbox_7z", tmp);
+    CreateDirectoryW(dir, NULL);
+    wchar_t exe[MAX_PATH], dll[MAX_PATH];
+    swprintf(exe, MAX_PATH, L"%ls\\7z.exe", dir);
+    swprintf(dll, MAX_PATH, L"%ls\\7z.dll", dir);
+    if (extract_rcdata_to(71, exe) && extract_rcdata_to(72, dll))
+        w2a(g_7z_dir, sizeof g_7z_dir, dir);
+}
+
 /* ---- browse handlers ---- */
 
 static void auto_output_for(const wchar_t *main_exe_w) {
@@ -546,6 +580,7 @@ int WINAPI WinMain(HINSTANCE hinst, HINSTANCE prev, LPSTR cmd, int show) {
         int wargc = 0;
         LPWSTR *wargv = CommandLineToArgvW(GetCommandLineW(), &wargc);
         if (wargv && wargc > 1) {
+            setup_embedded_7z();
             int is_pack = (wargc > 1 && _wcsicmp(wargv[1], L"pack") == 0);
             int has_loader = 0;
             for (int i = 2; i < wargc; i++)
@@ -579,7 +614,10 @@ int WINAPI WinMain(HINSTANCE hinst, HINSTANCE prev, LPSTR cmd, int show) {
     if (AllocConsole()) {
         ShowWindow(GetConsoleWindow(), SW_HIDE);
     }
-    ensure_7z_on_path();
+    /* Prefer the embedded 7-Zip; fall back to a system install if this build
+     * was made without one bundled. */
+    setup_embedded_7z();
+    if (!g_7z_dir[0]) ensure_7z_on_path();
 
     /* Font: Segoe UI 9pt, fallback to DEFAULT_GUI_FONT. */
     {
