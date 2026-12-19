@@ -1,0 +1,522 @@
+/*
+ * 7zBox virtual file system hook (injected into the packed app).
+ *
+ * The packed app is launched from exeDir, so its module directory is exeDir
+ * (the BGI/Ethornell engine resolves .arc archives and saves relative to the
+ * module dir). This DLL redirects a read of an exeDir path to dataDir ONLY
+ * when that exact file exists in dataDir (a packed loose file), so nothing is
+ * materialised into exeDir. The external .arc, saves and newly created files
+ * stay in exeDir, matching the Enigma Virtual Box layout. dataDir's directory
+ * tree is mirrored into exeDir as empty folders at startup so new saves have a
+ * parent directory to land in.
+ *
+ * Config comes from the environment variables the loader sets:
+ *   ZBOX_DATADIR, ZBOX_EXEDIR  (no trailing backslash).
+ *
+ * Build (32-bit, matches the packed app): see build_vfs.bat.
+ * Uses MinHook (TsudaKageyu, BSD) -- sources under minhook/.
+ */
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <stdlib.h>
+#include <string.h>
+#include "MinHook.h"
+
+static wchar_t g_dataDir[MAX_PATH];
+static wchar_t g_exeDir[MAX_PATH];
+static size_t g_exeLen = 0;
+
+/* ONRAM: packed files served from memory instead of dataDir. */
+#define ONRAM_MAX 4096
+typedef struct { wchar_t *name; unsigned char *data; unsigned long long size; } RAMFILE;
+static RAMFILE g_ram[ONRAM_MAX];
+static int g_ramCount = 0;
+static int g_onram = 0;
+
+/* Load the ONRAM payload the loader wrote (ZBOX_ONRAM). Returns 1 if present. */
+static int load_onram(void) {
+    wchar_t path[MAX_PATH];
+    if (!GetEnvironmentVariableW(L"ZBOX_ONRAM", path, MAX_PATH) || !path[0]) return 0;
+    HANDLE h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    DWORD sz = GetFileSize(h, NULL);
+    unsigned char *b = (unsigned char *)malloc(sz ? sz : 1);
+    DWORD rd = 0;
+    if (!b || !ReadFile(h, b, sz, &rd, NULL) || rd != sz) { free(b); CloseHandle(h); return 0; }
+    CloseHandle(h);
+    if (sz < 8 || memcmp(b, "7ZBR", 4) != 0) { free(b); return 0; }
+    unsigned long count = (unsigned long)b[4] | ((unsigned long)b[5] << 8) |
+                          ((unsigned long)b[6] << 16) | ((unsigned long)b[7] << 24);
+    size_t off = 8;
+    for (unsigned long i = 0; i < count && g_ramCount < ONRAM_MAX; i++) {
+        if (off + 4 > sz) break;
+        unsigned long nl = (unsigned long)b[off] | ((unsigned long)b[off + 1] << 8) |
+                           ((unsigned long)b[off + 2] << 16) | ((unsigned long)b[off + 3] << 24);
+        off += 4;
+        if (off + nl + 8 > sz) break;
+        wchar_t wname[MAX_PATH];
+        int nc = MultiByteToWideChar(CP_UTF8, 0, (char *)(b + off), (int)nl, wname, MAX_PATH - 1);
+        wname[nc > 0 ? nc : 0] = 0;
+        for (wchar_t *p = wname; *p; p++) if (*p == L'/') *p = L'\\';
+        off += nl;
+        unsigned long long fsz = 0;
+        for (int k = 0; k < 8; k++) fsz |= ((unsigned long long)b[off + k]) << (8 * k);
+        off += 8;
+        if (off + fsz > sz) break;
+        RAMFILE *rf = &g_ram[g_ramCount];
+        rf->name = _wcsdup(wname);
+        rf->size = fsz;
+        rf->data = (unsigned char *)malloc((size_t)(fsz ? fsz : 1));
+        if (rf->name && rf->data) { memcpy(rf->data, b + off, (size_t)fsz); g_ramCount++; }
+        off += (size_t)fsz;
+    }
+    free(b);
+    return g_ramCount > 0;
+}
+
+/* Match an exeDir-relative path against the ONRAM table. */
+static RAMFILE *ram_find(const wchar_t *exePath) {
+    if (!g_onram || !exePath || g_exeLen == 0) return NULL;
+    size_t n = wcslen(exePath);
+    if (n < g_exeLen || _wcsnicmp(exePath, g_exeDir, g_exeLen) != 0) return NULL;
+    if (exePath[g_exeLen] != L'\\' && exePath[g_exeLen] != L'/') return NULL;
+    const wchar_t *rel = exePath + g_exeLen + 1;
+    for (int i = 0; i < g_ramCount; i++)
+        if (_wcsicmp(g_ram[i].name, rel) == 0) return &g_ram[i];
+    return NULL;
+}
+
+static void trim_slash(wchar_t *s) {
+    size_t n = wcslen(s);
+    while (n > 0 && (s[n - 1] == L'\\' || s[n - 1] == L'/')) { s[--n] = 0; }
+}
+
+/* exeDir\<rel>  ->  dataDir\<rel>. Returns 1 if it was an exeDir path. */
+static int redir(const wchar_t *in, wchar_t *out, size_t outc) {
+    if (!in || g_exeLen == 0) return 0;
+    size_t n = wcslen(in);
+    if (n < g_exeLen) return 0;
+    if (_wcsnicmp(in, g_exeDir, g_exeLen) != 0) return 0;
+    if (in[g_exeLen] != L'\\' && in[g_exeLen] != L'/' && in[g_exeLen] != 0) return 0;
+    wsprintfW(out, L"%s%s", g_dataDir, in + g_exeLen);
+    (void)outc;
+    return 1;
+}
+
+/* The app runs from exeDir. A file that exists in dataDir (a packed loose file)
+ * is served from dataDir; anything exeDir already has (.arc, saves) or that
+ * dataDir lacks is left in exeDir. Real_GetFileAttributesW bypasses the hook. */
+typedef DWORD (WINAPI *PFN_GetFileAttributesW)(LPCWSTR);
+static PFN_GetFileAttributesW Real_GetFileAttributesW = NULL;
+static int should_redirect(const wchar_t *in, wchar_t *out, size_t outc) {
+    wchar_t alt[MAX_PATH * 2];
+    if (!redir(in, alt, MAX_PATH * 2)) return 0;
+    /* Existence probe via FindFirstFileW, not the hooked GetFileAttributesW,
+     * whose trampoline mis-reports inside this process. */
+    WIN32_FIND_DATAW fd;
+    HANDLE hf = FindFirstFileW(alt, &fd);
+    if (hf == INVALID_HANDLE_VALUE || (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+        if (hf != INVALID_HANDLE_VALUE) FindClose(hf);
+        return 0;
+    }
+    FindClose(hf);
+    wcsncpy(out, alt, outc);
+    out[outc - 1] = 0;
+    return 1;
+}
+
+/* ---------------- in-memory file handles (ONRAM) ---------------- */
+typedef struct { int active; RAMFILE *f; unsigned long long pos; } RAMH;
+static RAMH g_ramh[128];
+
+static HANDLE ram_open(RAMFILE *f) {
+    for (int i = 0; i < 128; i++) if (!g_ramh[i].active) {
+        g_ramh[i].active = 1; g_ramh[i].f = f; g_ramh[i].pos = 0;
+        return (HANDLE)(LONG_PTR)(0x7B000000u + (unsigned)i);
+    }
+    return INVALID_HANDLE_VALUE;
+}
+static RAMH *ram_h(HANDLE h) {
+    unsigned long v = (unsigned long)(LONG_PTR)h;
+    if (v < 0x7B000000u || v >= 0x7B000000u + 128) return NULL;
+    RAMH *r = &g_ramh[v - 0x7B000000u];
+    return r->active ? r : NULL;
+}
+
+typedef BOOL (WINAPI *PFN_ReadFile)(HANDLE, LPVOID, DWORD, LPDWORD, LPOVERLAPPED);
+static PFN_ReadFile Real_ReadFile = NULL;
+static BOOL WINAPI Hook_ReadFile(HANDLE h, LPVOID buf, DWORD n, LPDWORD read, LPOVERLAPPED ov) {
+    RAMH *r = ram_h(h);
+    if (!r) return Real_ReadFile(h, buf, n, read, ov);
+    if (ov) { SetLastError(ERROR_NOT_SUPPORTED); return FALSE; }
+    unsigned long long avail = (r->pos < r->f->size) ? r->f->size - r->pos : 0;
+    DWORD take = (avail < n) ? (DWORD)avail : n;
+    memcpy(buf, r->f->data + r->pos, take);
+    r->pos += take;
+    if (read) *read = take;
+    return TRUE;
+}
+
+typedef DWORD (WINAPI *PFN_SetFilePointer)(HANDLE, LONG, PLONG, DWORD);
+static PFN_SetFilePointer Real_SetFilePointer = NULL;
+static DWORD WINAPI Hook_SetFilePointer(HANDLE h, LONG dist, PLONG distHi, DWORD method) {
+    RAMH *r = ram_h(h);
+    if (!r) return Real_SetFilePointer(h, dist, distHi, method);
+    long long d = dist; if (distHi) d |= ((long long)(*distHi)) << 32;
+    long long base = (method == FILE_END) ? (long long)r->f->size
+                   : (method == FILE_CURRENT) ? (long long)r->pos : 0;
+    long long np = base + d;
+    if (np < 0) { SetLastError(ERROR_NEGATIVE_SEEK); return INVALID_SET_FILE_POINTER; }
+    r->pos = (unsigned long long)np;
+    if (distHi) *distHi = (LONG)(r->pos >> 32);
+    return (DWORD)r->pos;
+}
+
+typedef BOOL (WINAPI *PFN_SetFilePointerEx)(HANDLE, LARGE_INTEGER, PLARGE_INTEGER, DWORD);
+static PFN_SetFilePointerEx Real_SetFilePointerEx = NULL;
+static BOOL WINAPI Hook_SetFilePointerEx(HANDLE h, LARGE_INTEGER dist, PLARGE_INTEGER neu, DWORD method) {
+    RAMH *r = ram_h(h);
+    if (!r) return Real_SetFilePointerEx(h, dist, neu, method);
+    long long base = (method == FILE_END) ? (long long)r->f->size
+                   : (method == FILE_CURRENT) ? (long long)r->pos : 0;
+    long long np = base + dist.QuadPart;
+    if (np < 0) { SetLastError(ERROR_NEGATIVE_SEEK); return FALSE; }
+    r->pos = (unsigned long long)np;
+    if (neu) neu->QuadPart = np;
+    return TRUE;
+}
+
+typedef BOOL (WINAPI *PFN_GetFileSizeEx)(HANDLE, PLARGE_INTEGER);
+static PFN_GetFileSizeEx Real_GetFileSizeEx = NULL;
+static BOOL WINAPI Hook_GetFileSizeEx(HANDLE h, PLARGE_INTEGER sz) {
+    RAMH *r = ram_h(h);
+    if (!r) return Real_GetFileSizeEx(h, sz);
+    if (sz) sz->QuadPart = (long long)r->f->size;
+    return TRUE;
+}
+
+typedef DWORD (WINAPI *PFN_GetFileSize)(HANDLE, LPDWORD);
+static PFN_GetFileSize Real_GetFileSize = NULL;
+static DWORD WINAPI Hook_GetFileSize(HANDLE h, LPDWORD hi) {
+    RAMH *r = ram_h(h);
+    if (!r) return Real_GetFileSize(h, hi);
+    if (hi) *hi = (DWORD)(r->f->size >> 32);
+    return (DWORD)r->f->size;
+}
+
+typedef BOOL (WINAPI *PFN_CloseHandle)(HANDLE);
+static PFN_CloseHandle Real_CloseHandle = NULL;
+static BOOL WINAPI Hook_CloseHandle(HANDLE h) {
+    RAMH *r = ram_h(h);
+    if (!r) return Real_CloseHandle(h);
+    r->active = 0;
+    return TRUE;
+}
+
+/* ---------------- CreateFileW ---------------- */
+typedef HANDLE (WINAPI *PFN_CreateFileW)(LPCWSTR, DWORD, DWORD, LPSECURITY_ATTRIBUTES, DWORD, DWORD, HANDLE);
+static PFN_CreateFileW Real_CreateFileW = NULL;
+static HANDLE WINAPI Hook_CreateFileW(LPCWSTR name, DWORD access, DWORD share, LPSECURITY_ATTRIBUTES sa,
+                                       DWORD disp, DWORD flags, HANDLE templ) {
+    if (g_onram && name && (access & GENERIC_WRITE) == 0 &&
+        (disp == OPEN_EXISTING || disp == OPEN_ALWAYS)) {
+        RAMFILE *rf = ram_find(name);
+        if (rf) return ram_open(rf);
+    }
+    wchar_t alt[MAX_PATH * 2];
+    if (name && should_redirect(name, alt, MAX_PATH * 2)) name = alt;
+    return Real_CreateFileW(name, access, share, sa, disp, flags, templ);
+}
+
+/* ---------------- CreateFileA (ANSI) ---------------- */
+typedef HANDLE (WINAPI *PFN_CreateFileA)(LPCSTR, DWORD, DWORD, LPSECURITY_ATTRIBUTES, DWORD, DWORD, HANDLE);
+static PFN_CreateFileA Real_CreateFileA = NULL;
+static HANDLE WINAPI Hook_CreateFileA(LPCSTR name, DWORD access, DWORD share, LPSECURITY_ATTRIBUTES sa,
+                                       DWORD disp, DWORD flags, HANDLE templ) {
+    wchar_t w[MAX_PATH * 2]; w[0] = 0;
+    if (name) MultiByteToWideChar(CP_ACP, 0, name, -1, w, MAX_PATH * 2);
+    wchar_t alt[MAX_PATH * 2];
+    if (w[0] && should_redirect(w, alt, MAX_PATH * 2)) {
+        char aalt[MAX_PATH * 2];
+        WideCharToMultiByte(CP_ACP, 0, alt, -1, aalt, MAX_PATH * 2, NULL, NULL);
+        return Real_CreateFileA(aalt, access, share, sa, disp, flags, templ);
+    }
+    return Real_CreateFileA(name, access, share, sa, disp, flags, templ);
+}
+
+/* ---------------- GetFileAttributesW / ExW ---------------- */
+static DWORD WINAPI Hook_GetFileAttributesW(LPCWSTR name) {
+    DWORD a = Real_GetFileAttributesW(name);
+    if (a != INVALID_FILE_ATTRIBUTES) return a;
+    if (g_onram && name && ram_find(name)) return FILE_ATTRIBUTE_NORMAL;
+    wchar_t alt[MAX_PATH * 2];
+    if (name && redir(name, alt, MAX_PATH * 2)) return Real_GetFileAttributesW(alt);
+    return a;
+}
+
+typedef BOOL (WINAPI *PFN_GetFileAttributesExW)(LPCWSTR, GET_FILEEX_INFO_LEVELS, LPVOID);
+static PFN_GetFileAttributesExW Real_GetFileAttributesExW = NULL;
+static BOOL WINAPI Hook_GetFileAttributesExW(LPCWSTR name, GET_FILEEX_INFO_LEVELS lvl, LPVOID info) {
+    if (Real_GetFileAttributesExW(name, lvl, info)) return TRUE;
+    if (g_onram && name && lvl == GetFileExInfoStandard) {
+        RAMFILE *rf = ram_find(name);
+        if (rf) {
+            WIN32_FILE_ATTRIBUTE_DATA *d = (WIN32_FILE_ATTRIBUTE_DATA *)info;
+            memset(d, 0, sizeof *d);
+            d->dwFileAttributes = FILE_ATTRIBUTE_NORMAL;
+            d->nFileSizeLow = (DWORD)rf->size;
+            d->nFileSizeHigh = (DWORD)(rf->size >> 32);
+            return TRUE;
+        }
+    }
+    wchar_t alt[MAX_PATH * 2];
+    if (name && redir(name, alt, MAX_PATH * 2)) return Real_GetFileAttributesExW(alt, lvl, info);
+    return FALSE;
+}
+
+/* ---------------- DeleteFileW / MoveFileW / MoveFileExW / CopyFileW ---------------- */
+typedef BOOL (WINAPI *PFN_DeleteFileW)(LPCWSTR);
+static PFN_DeleteFileW Real_DeleteFileW = NULL;
+static BOOL WINAPI Hook_DeleteFileW(LPCWSTR name) {
+    wchar_t alt[MAX_PATH * 2];
+    if (name && should_redirect(name, alt, MAX_PATH * 2)) name = alt;
+    return Real_DeleteFileW(name);
+}
+
+typedef BOOL (WINAPI *PFN_MoveFileW)(LPCWSTR, LPCWSTR);
+static PFN_MoveFileW Real_MoveFileW = NULL;
+static BOOL WINAPI Hook_MoveFileW(LPCWSTR from, LPCWSTR to) {
+    wchar_t a1[MAX_PATH * 2], a2[MAX_PATH * 2];
+    if (from && should_redirect(from, a1, MAX_PATH * 2)) from = a1;
+    if (to && should_redirect(to, a2, MAX_PATH * 2)) to = a2;
+    return Real_MoveFileW(from, to);
+}
+
+typedef BOOL (WINAPI *PFN_MoveFileExW)(LPCWSTR, LPCWSTR, DWORD);
+static PFN_MoveFileExW Real_MoveFileExW = NULL;
+static BOOL WINAPI Hook_MoveFileExW(LPCWSTR from, LPCWSTR to, DWORD fl) {
+    wchar_t a1[MAX_PATH * 2], a2[MAX_PATH * 2];
+    if (from && should_redirect(from, a1, MAX_PATH * 2)) from = a1;
+    if (to && should_redirect(to, a2, MAX_PATH * 2)) to = a2;
+    return Real_MoveFileExW(from, to, fl);
+}
+
+typedef BOOL (WINAPI *PFN_CopyFileW)(LPCWSTR, LPCWSTR, BOOL);
+static PFN_CopyFileW Real_CopyFileW = NULL;
+static BOOL WINAPI Hook_CopyFileW(LPCWSTR from, LPCWSTR to, BOOL fail) {
+    wchar_t a1[MAX_PATH * 2], a2[MAX_PATH * 2];
+    if (from && should_redirect(from, a1, MAX_PATH * 2)) from = a1;
+    if (to && should_redirect(to, a2, MAX_PATH * 2)) to = a2;
+    return Real_CopyFileW(from, to, fail);
+}
+
+/* ---------------- FindFirstFileW / ExW (merge dataDir + exeDir listings) ---------------- */
+typedef struct { int active; HANDLE hD, hE; wchar_t patE[MAX_PATH * 2]; wchar_t dir[MAX_PATH * 2]; int phase; int ramIdx; } MERGE;
+static MERGE g_merges[64];
+
+static MERGE *merge_new(void) {
+    for (int i = 0; i < 64; i++) if (!g_merges[i].active) {
+        memset(&g_merges[i], 0, sizeof(MERGE));
+        g_merges[i].active = 1;
+        return &g_merges[i];
+    }
+    return NULL;
+}
+/* The caller holds the MERGE* we returned, so match on the pointer itself. */
+static MERGE *merge_from(HANDLE h) {
+    for (int i = 0; i < 64; i++) if (g_merges[i].active && h == (HANDLE)&g_merges[i]) return &g_merges[i];
+    return NULL;
+}
+
+typedef HANDLE (WINAPI *PFN_FindFirstFileW)(LPCWSTR, LPWIN32_FIND_DATAW);
+static PFN_FindFirstFileW Real_FindFirstFileW = NULL;
+typedef BOOL (WINAPI *PFN_FindNextFileW)(HANDLE, LPWIN32_FIND_DATAW);
+static PFN_FindNextFileW Real_FindNextFileW = NULL;
+typedef BOOL (WINAPI *PFN_FindClose)(HANDLE);
+static PFN_FindClose Real_FindClose = NULL;
+
+/* Skip a dataDir entry whose same-named file also exists in exeDir (exeDir wins
+ * for the merged view, e.g. a save that shadows a packed file). */
+static int dup_in_exe(MERGE *m, const wchar_t *name) {
+    wchar_t p[MAX_PATH * 2];
+    wsprintfW(p, m->patE, name); /* patE holds the exeDir dir prefix */
+    return GetFileAttributesW(p) != INVALID_FILE_ATTRIBUTES;
+}
+
+/* Fill a find entry from an ONRAM file (name is the final path component). */
+static void ram_fill(RAMFILE *rf, LPWIN32_FIND_DATAW fd) {
+    memset(fd, 0, sizeof *fd);
+    fd->dwFileAttributes = FILE_ATTRIBUTE_NORMAL;
+    fd->nFileSizeLow = (DWORD)rf->size;
+    fd->nFileSizeHigh = (DWORD)(rf->size >> 32);
+    const wchar_t *base = wcsrchr(rf->name, L'\\');
+    base = base ? base + 1 : rf->name;
+    wcsncpy(fd->cFileName, base, MAX_PATH - 1);
+}
+
+/* Next ONRAM file whose parent directory is `dir` and that is not already on disk. */
+static int ram_next(MERGE *m, LPWIN32_FIND_DATAW fd) {
+    while (m->ramIdx < g_ramCount) {
+        RAMFILE *rf = &g_ram[m->ramIdx++];
+        wchar_t full[MAX_PATH * 2];
+        wsprintfW(full, L"%s\\%s", g_exeDir, rf->name);
+        wchar_t parent[MAX_PATH * 2];
+        wcsncpy(parent, full, MAX_PATH * 2 - 1); parent[MAX_PATH * 2 - 1] = 0;
+        wchar_t *ps = wcsrchr(parent, L'\\');
+        if (ps) *ps = 0;
+        if (_wcsicmp(parent, m->dir) != 0) continue;
+        if (GetFileAttributesW(full) != INVALID_FILE_ATTRIBUTES) continue;
+        ram_fill(rf, fd);
+        return 1;
+    }
+    return 0;
+}
+
+static HANDLE WINAPI Hook_FindFirstFileW(LPCWSTR pat, LPWIN32_FIND_DATAW fd) {
+    wchar_t alt[MAX_PATH * 2];
+    int isData = pat && redir(pat, alt, MAX_PATH * 2);
+    if (!isData) return Real_FindFirstFileW(pat, fd);
+    MERGE *m = merge_new();
+    if (!m) return Real_FindFirstFileW(pat, fd);
+    /* remember the exeDir directory prefix so dup_in_exe can test names */
+    const wchar_t *sl = wcsrchr(alt, L'\\');
+    if (sl) { wchar_t dir[MAX_PATH * 2]; size_t dl = (size_t)(sl - alt); if (dl >= MAX_PATH * 2) dl = MAX_PATH * 2 - 1; wcsncpy(dir, alt, dl); dir[dl] = 0; wsprintfW(m->patE, L"%s\\%%s", dir); wcsncpy(m->dir, dir, MAX_PATH * 2 - 1); m->dir[MAX_PATH * 2 - 1] = 0; }
+    m->ramIdx = 0;
+    m->hD = Real_FindFirstFileW(pat, fd);
+    m->hE = INVALID_HANDLE_VALUE;
+    m->phase = 0;
+    if (m->hD == INVALID_HANDLE_VALUE) {
+        /* nothing in dataDir: list exeDir, then append ONRAM files */
+        m->hE = Real_FindFirstFileW(alt, fd);
+        if (m->hE != INVALID_HANDLE_VALUE) { m->phase = 1; return (HANDLE)m; }
+        m->phase = 2;
+        if (ram_next(m, fd)) return (HANDLE)m;
+        m->active = 0;
+        return INVALID_HANDLE_VALUE;
+    }
+    if (dup_in_exe(m, fd->cFileName)) {
+        /* advance to a non-duplicate before returning */
+        while (Real_FindNextFileW(m->hD, fd)) { if (!dup_in_exe(m, fd->cFileName)) return (HANDLE)m; }
+        Real_FindClose(m->hD); m->hD = INVALID_HANDLE_VALUE; m->phase = 1;
+        m->hE = Real_FindFirstFileW(alt, fd);
+        if (m->hE == INVALID_HANDLE_VALUE) { m->active = 0; return INVALID_HANDLE_VALUE; }
+    }
+    return (HANDLE)m;
+}
+
+static BOOL WINAPI Hook_FindNextFileW(HANDLE h, LPWIN32_FIND_DATAW fd) {
+    MERGE *m = merge_from(h);
+    if (!m) return Real_FindNextFileW(h, fd);
+    if (m->phase == 0) {
+        while (Real_FindNextFileW(m->hD, fd)) { if (!dup_in_exe(m, fd->cFileName)) return TRUE; }
+        Real_FindClose(m->hD); m->hD = INVALID_HANDLE_VALUE; m->phase = 1;
+        /* rebuild the exeDir pattern from the stored prefix */
+        wchar_t pat[MAX_PATH * 2];
+        wsprintfW(pat, m->patE, L"*");
+        m->hE = Real_FindFirstFileW(pat, fd);
+        if (m->hE != INVALID_HANDLE_VALUE) return TRUE;
+        m->phase = 2;
+        return ram_next(m, fd) ? TRUE : FALSE;
+    }
+    if (m->phase == 1) {
+        if (Real_FindNextFileW(m->hE, fd)) return TRUE;
+        m->phase = 2;
+    }
+    return ram_next(m, fd) ? TRUE : FALSE;
+}
+
+static BOOL WINAPI Hook_FindClose(HANDLE h) {
+    MERGE *m = merge_from(h);
+    if (!m) return Real_FindClose(h);
+    if (m->hD && m->hD != INVALID_HANDLE_VALUE) Real_FindClose(m->hD);
+    if (m->hE && m->hE != INVALID_HANDLE_VALUE) Real_FindClose(m->hE);
+    m->active = 0;
+    return TRUE;
+}
+
+/* ---------------- install ---------------- */
+static void hook_one(const wchar_t *mod, const char *name, LPVOID detour, LPVOID *orig) {
+    HMODULE h = GetModuleHandleW(mod);
+    if (!h) return;
+    FARPROC p = GetProcAddress(h, name);
+    if (!p) return;
+    if (MH_CreateHook((LPVOID)p, detour, orig) == MH_OK) MH_EnableHook((LPVOID)p);
+}
+
+/* Mirror dataDir's directory tree into exeDir as empty folders. The engine
+ * writes new files (saves) next to its module dir (exeDir); if a folder only
+ * exists in dataDir the write fails with a bogus "disk full". Files are NOT
+ * copied, so packed loose files stay virtual. */
+static void mirror_dirs(const wchar_t *src, const wchar_t *dst) {
+    wchar_t pat[MAX_PATH * 2];
+    wsprintfW(pat, L"%s\\*", src);
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW(pat, &fd);
+    if (h == INVALID_HANDLE_VALUE) return;
+    do {
+        if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
+        if (!wcscmp(fd.cFileName, L".") || !wcscmp(fd.cFileName, L"..")) continue;
+        wchar_t s2[MAX_PATH * 2], d2[MAX_PATH * 2];
+        wsprintfW(s2, L"%s\\%s", src, fd.cFileName);
+        wsprintfW(d2, L"%s\\%s", dst, fd.cFileName);
+        CreateDirectoryW(d2, NULL);
+        mirror_dirs(s2, d2);
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+}
+
+static void install(void) {
+    GetEnvironmentVariableW(L"ZBOX_DATADIR", g_dataDir, MAX_PATH);
+    GetEnvironmentVariableW(L"ZBOX_EXEDIR", g_exeDir, MAX_PATH);
+    trim_slash(g_dataDir); trim_slash(g_exeDir);
+    g_exeLen = wcslen(g_exeDir);
+    g_onram = load_onram();
+    if (g_exeLen && g_dataDir[0]) mirror_dirs(g_dataDir, g_exeDir);
+    /* ONRAM keeps files in memory, so mirror their parent directories into exeDir
+     * as empty folders; otherwise a new file written into one fails ("disk full"). */
+    if (g_onram && g_exeLen) {
+        for (int i = 0; i < g_ramCount; i++) {
+            wchar_t full[MAX_PATH * 2];
+            wsprintfW(full, L"%s\\%s", g_exeDir, g_ram[i].name);
+            for (wchar_t *p = full + g_exeLen + 1; *p; p++) if (*p == L'\\') {
+                *p = 0; CreateDirectoryW(full, NULL); *p = L'\\';
+            }
+        }
+    }
+    if (g_exeLen == 0 || (g_dataDir[0] == 0 && !g_onram)) return;
+    if (MH_Initialize() != MH_OK) return;
+    /* kernelbase first, then kernel32. Modern 64-bit apps resolve the file APIs
+     * from kernelbase directly, so hooking only kernel32 misses them. The
+     * trampoline (Real_*) must come from kernelbase ONLY: kernel32's own
+     * CreateFileW forwards into kernelbase, so a trampoline pointing at kernel32
+     * would call straight back into the hooked kernelbase and recurse forever.
+     * The kernel32 pass therefore adds a detour but must not overwrite Real_*. */
+    const wchar_t *mods[2] = { L"kernelbase.dll", L"kernel32.dll" };
+    for (int mi = 0; mi < 2; mi++) {
+        const wchar_t *m = mods[mi];
+        LPVOID *cap = (mi == 0) ? NULL : (LPVOID *)1;
+        hook_one(m, "CreateFileW", (LPVOID)Hook_CreateFileW, cap ? NULL : (LPVOID *)&Real_CreateFileW);
+        hook_one(m, "ReadFile", (LPVOID)Hook_ReadFile, cap ? NULL : (LPVOID *)&Real_ReadFile);
+        hook_one(m, "SetFilePointer", (LPVOID)Hook_SetFilePointer, cap ? NULL : (LPVOID *)&Real_SetFilePointer);
+        hook_one(m, "SetFilePointerEx", (LPVOID)Hook_SetFilePointerEx, cap ? NULL : (LPVOID *)&Real_SetFilePointerEx);
+        hook_one(m, "GetFileSize", (LPVOID)Hook_GetFileSize, cap ? NULL : (LPVOID *)&Real_GetFileSize);
+        hook_one(m, "GetFileSizeEx", (LPVOID)Hook_GetFileSizeEx, cap ? NULL : (LPVOID *)&Real_GetFileSizeEx);
+        hook_one(m, "CloseHandle", (LPVOID)Hook_CloseHandle, cap ? NULL : (LPVOID *)&Real_CloseHandle);
+        hook_one(m, "CreateFileA", (LPVOID)Hook_CreateFileA, cap ? NULL : (LPVOID *)&Real_CreateFileA);
+        hook_one(m, "GetFileAttributesW", (LPVOID)Hook_GetFileAttributesW, cap ? NULL : (LPVOID *)&Real_GetFileAttributesW);
+        hook_one(m, "GetFileAttributesExW", (LPVOID)Hook_GetFileAttributesExW, cap ? NULL : (LPVOID *)&Real_GetFileAttributesExW);
+        hook_one(m, "DeleteFileW", (LPVOID)Hook_DeleteFileW, cap ? NULL : (LPVOID *)&Real_DeleteFileW);
+        hook_one(m, "MoveFileW", (LPVOID)Hook_MoveFileW, cap ? NULL : (LPVOID *)&Real_MoveFileW);
+        hook_one(m, "MoveFileExW", (LPVOID)Hook_MoveFileExW, cap ? NULL : (LPVOID *)&Real_MoveFileExW);
+        hook_one(m, "CopyFileW", (LPVOID)Hook_CopyFileW, cap ? NULL : (LPVOID *)&Real_CopyFileW);
+        hook_one(m, "FindFirstFileW", (LPVOID)Hook_FindFirstFileW, cap ? NULL : (LPVOID *)&Real_FindFirstFileW);
+        hook_one(m, "FindNextFileW", (LPVOID)Hook_FindNextFileW, cap ? NULL : (LPVOID *)&Real_FindNextFileW);
+        hook_one(m, "FindClose", (LPVOID)Hook_FindClose, cap ? NULL : (LPVOID *)&Real_FindClose);
+    }
+}
+
+BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID r) {
+    (void)h; (void)r;
+    if (reason == DLL_PROCESS_ATTACH) { DisableThreadLibraryCalls(h); install(); }
+    return TRUE;
+}

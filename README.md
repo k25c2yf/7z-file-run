@@ -1,0 +1,84 @@
+# 7zBox
+
+A single-file packer for Windows applications, in the spirit of Enigma
+Virtual Box / MoleBox: pack a program folder into **one self-contained
+EXE** with a high-compression 7z payload appended to the PE file.
+
+- **Container layout:** `[PE][meta @ pe_end][trailing data][7z archive @ EOF]`
+  — the 7z archive is a real, valid 7z appended at the end of the file, so
+  7-Zip itself can open and list the container.
+- **Compression:** non-solid 7z (LZMA2), default level 7 (`--level 0..9`).
+- **Modes:**
+  - *disk mode* — the loader extracts the payload to `<stem>_data\` next to
+    the container EXE and runs the main program from there.
+  - *ONRAM mode* (`--onram`) — zero disk footprint: the payload is served
+    straight from memory through an injected VFS hook DLL; only the main
+    EXE is briefly written to disk and removed on exit.
+- **VFS hook** (Windows): a MinHook-based DLL injected into the packed
+  program redirects file opens to the in-memory payload, so the app reads
+  its data files without them ever touching the disk.
+- **Icons:** the packer injects the main EXE's `RT_ICON` / `RT_GROUP_ICON`
+  and a manifest into the container's own `.rsrc`, so Explorer shows the
+  app icon on the container EXE.
+- **Bitness:** x86 and x64 (the hook DLL must match the packed app's
+  bitness; the loader embeds the matching hook DLL as `RT_RCDATA`).
+
+## Usage
+
+```
+7zbox64.exe pack <main.exe> <folder> -o <output.exe> [--loader <loader.exe>] [--onram] [--level N] [--delete-on-exit]
+7zbox64.exe info <container.exe>
+```
+
+The packer shells out to the 7-Zip CLI (`7z.exe` must be on `PATH`).
+
+## Building
+
+### Windows (host)
+
+Requires MinGW-w64 (x64 + 32-bit) and the LZMA SDK 26.06 extracted to
+`%USERPROFILE%\lzma2606` (see `build_loader.bat` for the exact file list).
+
+```bat
+build_packer.bat x64      REM -> 7zbox64.exe (packer)
+build_packer.bat x86      REM -> 7zbox32.exe
+build_vfs.bat             REM -> vfs\vfs_hook.dll   (32-bit hook)
+build_vfs.bat x64         REM -> vfs\vfs_hook64.dll (64-bit hook)
+build_loader.bat x86      REM -> loader32.exe (embeds vfs\vfs_hook.dll)
+build_loader.bat x64      REM -> loader64.exe (embeds vfs\vfs_hook64.dll)
+```
+
+Note: `build_loader.bat` and `build_packer.bat` share one object directory
+and never clean it — delete it before switching bitness.
+
+### Linux (dev box)
+
+```sh
+./build.sh                # packer (7zbox.c, pure C)
+./build_loader.sh         # loader stub (needs LZMA SDK in /tmp/lzma2606)
+```
+
+## Repository layout
+
+```
+7zbox.c            packer (pure C; shells out to 7z CLI)
+loader.cpp         loader stub (C++ against the LZMA SDK; extracts / serves payload)
+vfs/
+  vfs_hook.c       MinHook-based VFS hook DLL (ONRAM file serving)
+  vfs_hook.rc      resource script embedding the hook DLL into the loader
+  include/         MinHook.h
+  minhook/         vendored MinHook (+ HDE disassembler)
+build*.sh/.bat     build scripts (Linux dev box / Windows host)
+tests/             small test programs (DLL dependency, config persistence)
+SPEC.md            design specification
+```
+
+## Dependencies
+
+- [LZMA SDK](https://www.7-zip.org/sdk.html) 26.06 (loader build)
+- [MinHook](https://github.com/TsudaKageyu/minhook) (vendored under `vfs/minhook`)
+- 7-Zip CLI (packer runtime)
+
+## License
+
+MIT — see [LICENSE](LICENSE).

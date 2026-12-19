@@ -1,0 +1,14 @@
+# build outputs
+*.exe
+*.dll
+*.o
+*.obj
+7zbox
+obj_loader/
+obj_loader_win/
+
+# editor / OS noise
+*.bak
+*~
+Thumbs.db
+desktop.ini
