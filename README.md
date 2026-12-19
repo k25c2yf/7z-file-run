@@ -1,5 +1,7 @@
 # 7zBox
 
+English | [繁體中文](README.zh-tw.md)
+
 A single-file packer for Windows applications, in the spirit of Enigma
 Virtual Box / MoleBox: pack a program folder into **one self-contained
 EXE** with a high-compression 7z payload appended to the PE file.
