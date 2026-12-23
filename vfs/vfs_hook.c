@@ -104,10 +104,43 @@ static int redir(const wchar_t *in, wchar_t *out, size_t outc) {
     if (n < g_exeLen) return 0;
     if (_wcsnicmp(in, g_exeDir, g_exeLen) != 0) return 0;
     if (in[g_exeLen] != L'\\' && in[g_exeLen] != L'/' && in[g_exeLen] != 0) return 0;
+    /* dataDir lives inside exeDir, so a path that is already under dataDir
+     * would be double-prefixed (dataDir\dataDir\...). Those are left as-is. */
+    if (g_dataDir[0]) {
+        size_t dl = wcslen(g_dataDir);
+        if (n >= dl && _wcsnicmp(in, g_dataDir, dl) == 0 &&
+            (in[dl] == 0 || in[dl] == L'\\' || in[dl] == L'/')) return 0;
+    }
     wsprintfW(out, L"%s%s", g_dataDir, in + g_exeLen);
     (void)outc;
     return 1;
 }
+
+/* Direct-mapped cache of dataDir existence probes. The packed file set is
+ * fixed once the loader has extracted it, so repeated probes for the same
+ * path -- notably the .arc archives, which are never in dataDir -- can be
+ * answered from cache instead of hitting FindFirstFileW every open. Not
+ * locked; a benign torn read only costs a wrong hit/miss that self-corrects.
+ * Mutating hooks (delete/move/copy/create-write) clear it. */
+#define PC_SLOTS 2048
+typedef struct { wchar_t path[MAX_PATH * 2]; int result; } PCACHE;
+static PCACHE g_pc[PC_SLOTS];
+static unsigned pc_hash(const wchar_t *s) {
+    unsigned h = 2166136261u;
+    for (const wchar_t *p = s; *p; p++) { h ^= (unsigned char)*p; h *= 16777619u; }
+    return h & (PC_SLOTS - 1);
+}
+static int pc_get(const wchar_t *path) {
+    PCACHE *e = &g_pc[pc_hash(path)];
+    if (e->path[0] && _wcsicmp(e->path, path) == 0) return e->result;
+    return -1;
+}
+static void pc_put(const wchar_t *path, int result) {
+    PCACHE *e = &g_pc[pc_hash(path)];
+    wcsncpy(e->path, path, MAX_PATH * 2 - 1); e->path[MAX_PATH * 2 - 1] = 0;
+    e->result = result;
+}
+static void pc_clear(void) { memset(g_pc, 0, sizeof g_pc); }
 
 /* exeDir\<rel> -> saveDir\<rel>, but only when that file already exists in the
  * save dir (something the app created earlier). Packed files stay served from
@@ -141,14 +174,19 @@ static int should_redirect(const wchar_t *in, wchar_t *out, size_t outc) {
     }
     if (!redir(in, alt, MAX_PATH * 2)) return 0;
     /* Existence probe via FindFirstFileW, not the hooked GetFileAttributesW,
-     * whose trampoline mis-reports inside this process. */
-    WIN32_FIND_DATAW fd;
-    HANDLE hf = FindFirstFileW(alt, &fd);
-    if (hf == INVALID_HANDLE_VALUE || (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+     * whose trampoline mis-reports inside this process. Cached: the packed
+     * set is static, so re-probing the same path (e.g. .arc on every open)
+     * is pure overhead. */
+    int exists = pc_get(in);
+    if (exists < 0) {
+        WIN32_FIND_DATAW fd;
+        HANDLE hf = FindFirstFileW(alt, &fd);
+        exists = (hf != INVALID_HANDLE_VALUE &&
+                  !(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY));
         if (hf != INVALID_HANDLE_VALUE) FindClose(hf);
-        return 0;
+        pc_put(in, exists);
     }
-    FindClose(hf);
+    if (!exists) return 0;
     wcsncpy(out, alt, outc);
     out[outc - 1] = 0;
     return 1;
@@ -328,7 +366,9 @@ static PFN_DeleteFileW Real_DeleteFileW = NULL;
 static BOOL WINAPI Hook_DeleteFileW(LPCWSTR name) {
     wchar_t alt[MAX_PATH * 2];
     if (name && should_redirect(name, alt, MAX_PATH * 2)) name = alt;
-    return Real_DeleteFileW(name);
+    BOOL r = Real_DeleteFileW(name);
+    pc_clear(); /* a dataDir file may be gone; drop stale probe results */
+    return r;
 }
 
 typedef BOOL (WINAPI *PFN_MoveFileW)(LPCWSTR, LPCWSTR);
@@ -337,7 +377,9 @@ static BOOL WINAPI Hook_MoveFileW(LPCWSTR from, LPCWSTR to) {
     wchar_t a1[MAX_PATH * 2], a2[MAX_PATH * 2];
     if (from && should_redirect(from, a1, MAX_PATH * 2)) from = a1;
     if (to && should_redirect(to, a2, MAX_PATH * 2)) to = a2;
-    return Real_MoveFileW(from, to);
+    BOOL r = Real_MoveFileW(from, to);
+    pc_clear();
+    return r;
 }
 
 typedef BOOL (WINAPI *PFN_MoveFileExW)(LPCWSTR, LPCWSTR, DWORD);
@@ -346,7 +388,9 @@ static BOOL WINAPI Hook_MoveFileExW(LPCWSTR from, LPCWSTR to, DWORD fl) {
     wchar_t a1[MAX_PATH * 2], a2[MAX_PATH * 2];
     if (from && should_redirect(from, a1, MAX_PATH * 2)) from = a1;
     if (to && should_redirect(to, a2, MAX_PATH * 2)) to = a2;
-    return Real_MoveFileExW(from, to, fl);
+    BOOL r = Real_MoveFileExW(from, to, fl);
+    pc_clear();
+    return r;
 }
 
 typedef BOOL (WINAPI *PFN_CopyFileW)(LPCWSTR, LPCWSTR, BOOL);
@@ -355,7 +399,9 @@ static BOOL WINAPI Hook_CopyFileW(LPCWSTR from, LPCWSTR to, BOOL fail) {
     wchar_t a1[MAX_PATH * 2], a2[MAX_PATH * 2];
     if (from && should_redirect(from, a1, MAX_PATH * 2)) from = a1;
     if (to && should_redirect(to, a2, MAX_PATH * 2)) to = a2;
-    return Real_CopyFileW(from, to, fail);
+    BOOL r = Real_CopyFileW(from, to, fail);
+    pc_clear();
+    return r;
 }
 
 /* ---------------- FindFirstFileW / ExW (merge dataDir + exeDir listings) ---------------- */
