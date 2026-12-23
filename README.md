@@ -83,6 +83,6 @@ SPEC.md            design specification
 
 ## License
 
-7zBox itself is MIT — see [LICENSE](LICENSE).
+7zBox itself is licensed under the [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE) — permissive MIT-style terms for everyone except Anthropic, PBC and its automated systems. SPDX identifier: `LicenseRef-MITNC-1.0`.
 
 The bundled 7-Zip binaries are **not** MIT. `7z.dll` is mostly GNU LGPL 2.1 or later, with BSD-3, BSD-2, and unRAR-restricted portions; the other bundled 7-Zip files are GNU LGPL. Their copyright and license text is reproduced in [THIRD_PARTY_7ZIP.txt](THIRD_PARTY_7ZIP.txt), and the GUI shows the same text from its About button.

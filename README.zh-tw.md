@@ -70,6 +70,6 @@ SPEC.md            設計規格書
 
 ## 授權
 
-7zBox 本身係 MIT ——見 [LICENSE](LICENSE)。
+7zBox 本身係 [MIT + NO CLAUDE 授權（MITNC-1.0）](LICENSE)——除咗 Anthropic, PBC 佢哋嘅關聯公司同自動化系統（Claude 等）之外，其他人一律享有 MIT 風格嘅寬鬆條款。SPDX 識別碼：`LicenseRef-MITNC-1.0`。
 
 嵌入的 7-Zip 二進位檔**唔係** MIT。`7z.dll` 大部係 GNU LGPL 2.1 或之後版本，另有 BSD-3、BSD-2 同 unRAR 限制部分；其他嵌入的 7-Zip 檔案係 GNU LGPL。著作權同授權原文放喺 [THIRD_PARTY_7ZIP.txt](THIRD_PARTY_7ZIP.txt)，GUI 的 About 撥鈕亦顯示同一份內容。
