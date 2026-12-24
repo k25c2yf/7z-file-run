@@ -20,6 +20,7 @@
 #include <windows.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdarg.h>
 #include "MinHook.h"
 
 static wchar_t g_dataDir[MAX_PATH];
@@ -528,6 +529,187 @@ static BOOL WINAPI Hook_FindClose(HANDLE h) {
     return TRUE;
 }
 
+/* ---------------- ntdll native file APIs (ONRAM DLL loading) ----------------
+ * The PE loader (ntdll LdrLoadDll) opens DLLs through the native API
+ * (NtCreateFile / NtOpenFile / NtQueryAttributesFile), which bypass the
+ * kernel32/kernelbase hooks above. In ONRAM a packed DLL exists only in the
+ * RAM table, so the loader's open fails and LoadLibrary returns error 126.
+ * These hooks serve RAM files to the loader:
+ *   - NtQueryAttributesFile: report existence + size for a RAM file.
+ *   - NtCreateFile / NtOpenFile: materialise the RAM data into a
+ *     delete-on-close temp file and open that, returning a real handle so
+ *     the loader can NtCreateSection / NtMapViewOfSection it. The mapped
+ *     section keeps the temp file alive; it disappears when the DLL is
+ *     unloaded. Non-RAM paths fall through to the real ntdll function. */
+typedef LONG NTSTATUS_ZB;
+#define STATUS_SUCCESS_ZB ((NTSTATUS_ZB)0)
+#define STATUS_OBJECT_NAME_NOT_FOUND_ZB ((NTSTATUS_ZB)0xC0000034L)
+
+/* Optional diagnostic log (set ZBOX_VFS_DBG=1). Appends one line per event.
+ * Re-entrancy guard: vfs_log opens the log with CreateFileW, which routes
+ * through the hooked NtCreateFile, which calls vfs_log again -> infinite
+ * recursion / stack overflow without this guard. */
+static int g_vfsdbg = 0;
+static int g_vfslog_busy = 0;
+static void vfs_log(const wchar_t *fmt, ...)
+{
+    if (!g_vfsdbg || g_vfslog_busy) return;
+    g_vfslog_busy = 1;
+    wchar_t path[MAX_PATH];
+    DWORD tn = GetTempPathW(MAX_PATH, path);
+    if (tn == 0 || tn >= MAX_PATH) return;
+    trim_slash(path);
+    wchar_t full[MAX_PATH * 2];
+    wsprintfW(full, L"%s\\7zbox_vfs_dbg.txt", path);
+    HANDLE h = CreateFileW(full, FILE_APPEND_DATA,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_ALWAYS,
+                           FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) return;
+    wchar_t line[1024];
+    va_list ap; va_start(ap, fmt); wvsprintfW(line, fmt, ap); va_end(ap);
+    wcscat(line, L"\r\n");
+    DWORD wr = 0; WriteFile(h, line, (DWORD)(wcslen(line) * sizeof(wchar_t)), &wr, NULL);
+    CloseHandle(h);
+    g_vfslog_busy = 0;
+}
+
+typedef struct _UNICODE_STRING_ZB {
+    USHORT Length; USHORT MaximumLength; PWSTR Buffer;
+} UNICODE_STRING_ZB;
+typedef struct _OBJECT_ATTRIBUTES_ZB {
+    ULONG Length; HANDLE RootDirectory; UNICODE_STRING_ZB *ObjectName;
+    ULONG Attributes; PVOID SecurityDescriptor; PVOID SecurityQualityOfService;
+} OBJECT_ATTRIBUTES_ZB;
+typedef struct _IO_STATUS_BLOCK_ZB { NTSTATUS_ZB Status; ULONG_PTR Information; } IO_STATUS_BLOCK_ZB;
+typedef struct _FILE_BASIC_INFORMATION_ZB {
+    LARGE_INTEGER CreationTime, LastAccessTime, LastWriteTime, ChangeTime;
+    ULONG FileAttributes;
+} FILE_BASIC_INFORMATION_ZB;
+
+typedef NTSTATUS_ZB (NTAPI *PFN_NtQueryAttributesFile)(
+    OBJECT_ATTRIBUTES_ZB *, FILE_BASIC_INFORMATION_ZB *);
+typedef NTSTATUS_ZB (NTAPI *PFN_NtCreateFile)(
+    PHANDLE, ACCESS_MASK, OBJECT_ATTRIBUTES_ZB *, IO_STATUS_BLOCK_ZB *,
+    PLARGE_INTEGER, ULONG, ULONG, ULONG, ULONG, PVOID, ULONG);
+typedef NTSTATUS_ZB (NTAPI *PFN_NtOpenFile)(
+    PHANDLE, ACCESS_MASK, OBJECT_ATTRIBUTES_ZB *, IO_STATUS_BLOCK_ZB *,
+    ULONG, ULONG);
+
+static PFN_NtQueryAttributesFile Real_NtQueryAttributesFile = NULL;
+static PFN_NtCreateFile Real_NtCreateFile = NULL;
+static PFN_NtOpenFile Real_NtOpenFile = NULL;
+
+/* Extract the wide path from an OBJECT_ATTRIBUTES. NT native paths carry a
+ * "\??\X:\..." global-DOS-device prefix; strip it to get the Win32 form.
+ * Only the "\??\" form is translated; other forms pass through unchanged. */
+static int nt_obj_path(const OBJECT_ATTRIBUTES_ZB *oa, wchar_t *out, size_t outc) {
+    if (!oa || !oa->ObjectName || !oa->ObjectName->Buffer) return 0;
+    USHORT len = oa->ObjectName->Length;              /* bytes */
+    size_t wlen = (size_t)len / sizeof(wchar_t);
+    if (wlen == 0 || wlen >= outc) return 0;
+    memcpy(out, oa->ObjectName->Buffer, len);
+    out[wlen] = 0;
+    if (wlen >= 4 && out[0] == L'\\' && out[1] == L'?' && out[2] == L'?' && out[3] == L'\\') {
+        size_t rem = wlen - 4;
+        memmove(out, out + 4, rem * sizeof(wchar_t));
+        out[rem] = 0;
+    }
+    return 1;
+}
+
+/* Materialise a RAM file into a delete-on-close temp file and open it with
+ * the caller's access/share. Returns a real handle, or NULL on failure.
+ * The first handle stays open across the reopen so the file is not deleted
+ * between create and open; the loader's handle (plus the mapped section)
+ * then keeps it alive until the DLL is unloaded. */
+static HANDLE ram_materialize(RAMFILE *rf, ACCESS_MASK access, ACCESS_MASK share) {
+    wchar_t tmp[MAX_PATH];
+    DWORD tn = GetTempPathW(MAX_PATH, tmp);
+    if (tn == 0 || tn >= MAX_PATH) return NULL;
+    trim_slash(tmp);
+    wchar_t path[MAX_PATH * 2];
+    wsprintfW(path, L"%s\\7zbox_dll_%lu_%u.tmp", tmp,
+              (unsigned long)GetCurrentProcessId(), (unsigned)(rf - g_ram));
+    HANDLE h1 = CreateFileW(path, GENERIC_WRITE,
+                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                            NULL, CREATE_ALWAYS,
+                            FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, NULL);
+    if (h1 == INVALID_HANDLE_VALUE) return NULL;
+    DWORD wr = 0;
+    BOOL ok = (rf->size == 0) ||
+              WriteFile(h1, rf->data, (DWORD)rf->size, &wr, NULL);
+    if (ok && rf->size != 0) FlushFileBuffers(h1);
+    HANDLE h2 = INVALID_HANDLE_VALUE;
+    if (ok)
+        /* h1 is still open holding GENERIC_WRITE, so h2's share mode MUST
+         * include FILE_SHARE_WRITE or the reopen fails with a sharing
+         * violation. The temp file is an implementation detail; give it full
+         * sharing so the loader's handle (and its mapped section) can open it. */
+        h2 = CreateFileW(path, access ? access : GENERIC_READ,
+                         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                         NULL, OPEN_EXISTING,
+                         FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, NULL);
+    CloseHandle(h1);
+    return (h2 == INVALID_HANDLE_VALUE) ? NULL : h2;
+}
+
+static NTSTATUS_ZB WINAPI Hook_NtQueryAttributesFile(OBJECT_ATTRIBUTES_ZB *oa,
+                                                     FILE_BASIC_INFORMATION_ZB *fbi) {
+    NTSTATUS_ZB st = Real_NtQueryAttributesFile(oa, fbi);
+    if (st == STATUS_SUCCESS_ZB || !g_onram) return st;
+    wchar_t p[MAX_PATH * 2];
+    if (!nt_obj_path(oa, p, MAX_PATH * 2)) return st;
+    RAMFILE *rf = ram_find(p);
+    vfs_log(L"NtQueryAttributesFile path=%ls -> %ls", p, rf ? L"RAM" : L"miss");
+    if (!rf || !fbi) return st;
+    memset(fbi, 0, sizeof *fbi);
+    fbi->FileAttributes = FILE_ATTRIBUTE_NORMAL;
+    return STATUS_SUCCESS_ZB;
+}
+
+static NTSTATUS_ZB WINAPI Hook_NtCreateFile(PHANDLE out, ACCESS_MASK access,
+    OBJECT_ATTRIBUTES_ZB *oa, IO_STATUS_BLOCK_ZB *iosb, PLARGE_INTEGER alloc,
+    ULONG attrs, ULONG share, ULONG disp, ULONG opts, PVOID ea, ULONG ealen) {
+    if (g_onram && oa) {
+        wchar_t p[MAX_PATH * 2];
+        if (nt_obj_path(oa, p, MAX_PATH * 2)) {
+            RAMFILE *rf = ram_find(p);
+            vfs_log(L"NtCreateFile path=%ls -> %ls", p, rf ? L"RAM" : L"miss");
+            if (rf) {
+                HANDLE h = ram_materialize(rf, access, share);
+                vfs_log(L"NtCreateFile materialize %ls -> %ls", p, h ? L"ok" : L"NULL");
+                if (h) {
+                    *out = h;
+                    if (iosb) { iosb->Status = STATUS_SUCCESS_ZB; iosb->Information = 0; }
+                    return STATUS_SUCCESS_ZB;
+                }
+            }
+        }
+    }
+    return Real_NtCreateFile(out, access, oa, iosb, alloc, attrs, share, disp, opts, ea, ealen);
+}
+
+static NTSTATUS_ZB WINAPI Hook_NtOpenFile(PHANDLE out, ACCESS_MASK access,
+    OBJECT_ATTRIBUTES_ZB *oa, IO_STATUS_BLOCK_ZB *iosb, ULONG share, ULONG opts) {
+    if (g_onram && oa) {
+        wchar_t p[MAX_PATH * 2];
+        if (nt_obj_path(oa, p, MAX_PATH * 2)) {
+            RAMFILE *rf = ram_find(p);
+            vfs_log(L"NtOpenFile path=%ls -> %ls", p, rf ? L"RAM" : L"miss");
+            if (rf) {
+                HANDLE h = ram_materialize(rf, access, share);
+                vfs_log(L"NtOpenFile materialize %ls -> %ls", p, h ? L"ok" : L"NULL");
+                if (h) {
+                    *out = h;
+                    if (iosb) { iosb->Status = STATUS_SUCCESS_ZB; iosb->Information = 0; }
+                    return STATUS_SUCCESS_ZB;
+                }
+            }
+        }
+    }
+    return Real_NtOpenFile(out, access, oa, iosb, share, opts);
+}
+
 /* ---------------- install ---------------- */
 static void hook_one(const wchar_t *mod, const char *name, LPVOID detour, LPVOID *orig) {
     HMODULE h = GetModuleHandleW(mod);
@@ -563,6 +745,10 @@ static void install(void) {
     GetEnvironmentVariableW(L"ZBOX_DATADIR", g_dataDir, MAX_PATH);
     GetEnvironmentVariableW(L"ZBOX_EXEDIR", g_exeDir, MAX_PATH);
     GetEnvironmentVariableW(L"ZBOX_SAVEDIR", g_saveDir, MAX_PATH);
+    {
+        wchar_t dbg[8];
+        if (GetEnvironmentVariableW(L"ZBOX_VFS_DBG", dbg, 8) > 0 && dbg[0] == L'1') g_vfsdbg = 1;
+    }
     trim_slash(g_dataDir); trim_slash(g_exeDir); trim_slash(g_saveDir);
     g_exeLen = wcslen(g_exeDir);
     g_saveLen = wcslen(g_saveDir);
@@ -611,6 +797,15 @@ static void install(void) {
         hook_one(m, "FindNextFileW", (LPVOID)Hook_FindNextFileW, cap ? NULL : (LPVOID *)&Real_FindNextFileW);
         hook_one(m, "FindClose", (LPVOID)Hook_FindClose, cap ? NULL : (LPVOID *)&Real_FindClose);
     }
+    /* ntdll native file APIs: the PE loader opens DLLs through these, so a
+     * bare-name LoadLibrary of a packed DLL only works when they are hooked
+     * too (ONRAM). Trampolines come from ntdll itself. */
+    hook_one(L"ntdll.dll", "NtQueryAttributesFile", (LPVOID)Hook_NtQueryAttributesFile, (LPVOID *)&Real_NtQueryAttributesFile);
+    hook_one(L"ntdll.dll", "NtCreateFile", (LPVOID)Hook_NtCreateFile, (LPVOID *)&Real_NtCreateFile);
+    hook_one(L"ntdll.dll", "NtOpenFile", (LPVOID)Hook_NtOpenFile, (LPVOID *)&Real_NtOpenFile);
+    vfs_log(L"install onram=%d ramCount=%d exeDir=%ls ntdll: qaf=%p cf=%p of=%p",
+            g_onram, g_ramCount, g_exeDir,
+            (void *)Real_NtQueryAttributesFile, (void *)Real_NtCreateFile, (void *)Real_NtOpenFile);
 }
 
 BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID r) {
