@@ -51,6 +51,7 @@
 #define IDC_LOG         1014
 #define IDC_STATUS      1015
 #define IDC_ABOUT       1016
+#define IDC_NOASLR      1017
 
 #define WM_RUN_DONE (WM_APP + 1)
 
@@ -378,9 +379,10 @@ static void do_pack(void) {
 
     int onram = IsDlgButtonChecked(g_hMain, IDC_ONRAM) == BST_CHECKED;
     int del = IsDlgButtonChecked(g_hMain, IDC_DELETE) == BST_CHECKED;
+    int noaslr = IsDlgButtonChecked(g_hMain, IDC_NOASLR) == BST_CHECKED;
 
-    /* argv: pack <main> <folder> -o <out> --loader <loader> [--level N] [--onram] [--delete-on-exit] */
-    int n = 12;
+    /* argv: pack <main> <folder> -o <out> --loader <loader> [--level N] [--onram] [--delete-on-exit] [--no-aslr] */
+    int n = 13;
     char **argv = (char **)malloc(sizeof(char *) * (size_t)n);
     int k = 0;
     argv[k++] = dup_a(L"pack");
@@ -398,6 +400,7 @@ static void do_pack(void) {
     }
     if (onram) argv[k++] = dup_a(L"--onram");
     if (del) argv[k++] = dup_a(L"--delete-on-exit");
+    if (noaslr) argv[k++] = dup_a(L"--no-aslr");
 
     run_async(0, k, argv);
 }
@@ -483,20 +486,24 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             SendMessageW(lvl, CB_ADDSTRING, 0, (LPARAM)s);
         }
         SendMessageW(lvl, CB_SETCURSEL, 7, 0);
-        /* Row 5: actions */
+        /* Row 5: No-ASLR option */
+        CreateWindowW(L"BUTTON", L"No ASLR (clear DYNAMIC_BASE)",
+                      WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
+                      96, 140, 250, 22, h, (HMENU)IDC_NOASLR, g_hinst, NULL);
+        /* Row 6: actions */
         CreateWindowW(L"BUTTON", L"Pack", WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON,
-                      96, 140, 120, 28, h, (HMENU)IDC_PACK, g_hinst, NULL);
+                      96, 170, 120, 28, h, (HMENU)IDC_PACK, g_hinst, NULL);
         CreateWindowW(L"BUTTON", L"Info", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-                      228, 140, 90, 28, h, (HMENU)IDC_INFO, g_hinst, NULL);
+                      228, 170, 90, 28, h, (HMENU)IDC_INFO, g_hinst, NULL);
         CreateWindowW(L"BUTTON", L"About / 7-Zip license", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-                      328, 140, 170, 28, h, (HMENU)IDC_ABOUT, g_hinst, NULL);
+                      328, 170, 170, 28, h, (HMENU)IDC_ABOUT, g_hinst, NULL);
         CreateWindowW(L"STATIC", L"Ready.", WS_CHILD | WS_VISIBLE | SS_LEFT,
-                      12, 174, 624, 18, h, (HMENU)IDC_STATUS, g_hinst, NULL);
+                      12, 204, 624, 18, h, (HMENU)IDC_STATUS, g_hinst, NULL);
         /* Log */
         CreateWindowW(L"EDIT", L"",
                       WS_CHILD | WS_VISIBLE | WS_BORDER | ES_MULTILINE |
                       ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL,
-                      12, 196, 624, 300, h, (HMENU)IDC_LOG, g_hinst, NULL);
+                      12, 226, 624, 300, h, (HMENU)IDC_LOG, g_hinst, NULL);
         /* Apply font */
         {
             HWND c = GetWindow(h, GW_CHILD);
@@ -667,7 +674,7 @@ int WINAPI WinMain(HINSTANCE hinst, HINSTANCE prev, LPSTR cmd, int show) {
 
     g_hMain = CreateWindowExW(0, wc.lpszClassName, L"7zBox - pack a folder into one EXE",
                               WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
-                              CW_USEDEFAULT, CW_USEDEFAULT, 660, 540,
+                              CW_USEDEFAULT, CW_USEDEFAULT, 660, 570,
                               NULL, NULL, hinst, NULL);
     if (!g_hMain) return 1;
     ShowWindow(g_hMain, show);

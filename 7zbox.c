@@ -9,7 +9,7 @@
  *
  * Build:  gcc -O2 -o 7zbox 7zbox.c
  * Usage:
- *   7zbox pack <main.exe> <folder> -o <out.exe> [--delete-on-exit] [--onram] [--level N]
+ *   7zbox pack <main.exe> <folder> -o <out.exe> [--delete-on-exit] [--onram] [--no-aslr] [--level N]
  *   7zbox info <out.exe>
  *
  * M1 note: archive creation shells out to the system `7z` CLI
@@ -160,6 +160,56 @@ static unsigned char *slurp(const char *path, uint64_t *len) {
     fclose(f);
     *len = sz;
     return buf;
+}
+
+/* Clear the DYNAMIC_BASE (ASLR) flag in a PE's DllCharacteristics field.
+ * Some legacy EXEs contain code thunks that load absolute static VAs with no
+ * matching .reloc entries; when the OS relocates such an image under ASLR the
+ * thunks jump to garbage and the app crashes (e.g. Itsusora's $9290 gaiden
+ * error dialog).  Clearing DYNAMIC_BASE pins the image to its preferred base.
+ * DllCharacteristics lives at optional-header offset 0x46 in both PE32/PE32+.
+ * Returns 0 on success (also when the flag was already clear), -1 on error. */
+static int clear_dynamic_base(const char *path) {
+    uint64_t len = 0;
+    unsigned char *buf = slurp(path, &len);
+    if (!buf) { fprintf(stderr, "no-aslr: cannot read %s\n", path); return -1; }
+    if (len < 0x40 || buf[0] != 'M' || buf[1] != 'Z') {
+        fprintf(stderr, "no-aslr: %s is not a PE (bad DOS header)\n", path);
+        free(buf); return -1;
+    }
+    uint32_t lfanew = rd32(buf + 0x3C);
+    if ((size_t)lfanew + 24 + 0x48 > len) {
+        fprintf(stderr, "no-aslr: %s has truncated PE headers\n", path);
+        free(buf); return -1;
+    }
+    if (buf[lfanew] != 'P' || buf[lfanew + 1] != 'E') {
+        fprintf(stderr, "no-aslr: %s is not a PE (bad signature)\n", path);
+        free(buf); return -1;
+    }
+    uint16_t optsize = rd16(buf + lfanew + 20);
+    if (optsize < 0x48) {
+        fprintf(stderr, "no-aslr: %s optional header too small (%u bytes)\n", path, optsize);
+        free(buf); return -1;
+    }
+    size_t dc = (size_t)lfanew + 24 + 0x46;   /* DllCharacteristics */
+    uint16_t val = rd16(buf + dc);
+    if (!(val & 0x0040)) {
+        fprintf(stderr, "no-aslr: %s DYNAMIC_BASE already clear (DllCharacteristics=0x%04X)\n", path, val);
+        free(buf); return 0;
+    }
+    uint16_t nv = (uint16_t)(val & ~0x0040u);
+    buf[dc]     = (unsigned char)(nv & 0xFF);
+    buf[dc + 1] = (unsigned char)((nv >> 8) & 0xFF);
+    FILE *f = fopen(path, "r+b");
+    if (!f) { fprintf(stderr, "no-aslr: cannot open %s for writing\n", path); free(buf); return -1; }
+    if (fseek(f, (long)dc, SEEK_SET) != 0 || fwrite(buf + dc, 1, 2, f) != 2) {
+        fprintf(stderr, "no-aslr: failed to write patch to %s\n", path);
+        fclose(f); free(buf); return -1;
+    }
+    fclose(f);
+    fprintf(stderr, "no-aslr: cleared DYNAMIC_BASE in %s (0x%04X -> 0x%04X)\n", path, val, nv);
+    free(buf);
+    return 0;
 }
 
 static void build_meta(unsigned char *m, uint32_t flags, uint64_t pe_end,
@@ -456,11 +506,13 @@ static int cmd_pack(int argc, char **argv) {
     const char *main_exe = NULL, *folder = NULL, *out = NULL, *loader = NULL;
     uint32_t flags = 0;
     int level = 7;
+    int no_aslr = 0;
     for (int i = 0; i < argc; i++) {
         if (!strcmp(argv[i], "-o") && i + 1 < argc) out = argv[++i];
         else if (!strcmp(argv[i], "--loader") && i + 1 < argc) loader = argv[++i];
         else if (!strcmp(argv[i], "--delete-on-exit")) flags |= FLAG_DELETE_ON_EXIT;
         else if (!strcmp(argv[i], "--onram")) flags |= FLAG_ONRAM;
+        else if (!strcmp(argv[i], "--no-aslr")) no_aslr = 1;
         else if (!strcmp(argv[i], "--level") && i + 1 < argc) level = atoi(argv[++i]);
         else if (argv[i][0] != '-') {
             if (!main_exe) main_exe = argv[i];
@@ -468,7 +520,7 @@ static int cmd_pack(int argc, char **argv) {
         }
     }
     if (!main_exe || !folder || !out) {
-        fprintf(stderr, "usage: 7zbox pack <main.exe> <folder> -o <out.exe> --loader <loader.exe> [--delete-on-exit] [--onram] [--level N]\n");
+        fprintf(stderr, "usage: 7zbox pack <main.exe> <folder> -o <out.exe> --loader <loader.exe> [--delete-on-exit] [--onram] [--no-aslr] [--level N]\n");
         return 2;
     }
     if (!loader) {
@@ -508,6 +560,13 @@ static int cmd_pack(int argc, char **argv) {
     if (copy_file_to(main_exe, staged) != 0) {
         fprintf(stderr, "cannot stage main exe into folder (%s)\n", staged);
         return 1;
+    }
+    if (no_aslr) {
+        if (clear_dynamic_base(staged) != 0) {
+            fprintf(stderr, "error: --no-aslr: failed to patch staged main exe\n");
+            del_file(staged);
+            return 1;
+        }
     }
 
 #ifdef _WIN32
@@ -706,7 +765,7 @@ static int cmd_info(int argc, char **argv) {
 int main(int argc, char **argv) {
     if (argc < 2) {
         fprintf(stderr, "7zbox — EVB-style EXE packer (M2)\n"
-                        "usage: 7zbox pack <main.exe> <folder> -o <out.exe> --loader <loader.exe> [--delete-on-exit] [--onram] [--level N]\n"
+                        "usage: 7zbox pack <main.exe> <folder> -o <out.exe> --loader <loader.exe> [--delete-on-exit] [--onram] [--no-aslr] [--level N]\n"
                         "       7zbox info <out.exe>\n");
         return 2;
     }
