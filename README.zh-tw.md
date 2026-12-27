@@ -10,6 +10,8 @@
 - **兩種模式：**
   - *Disk mode* ——loader 將 payload 抽到 container EXE 隔離嘅 `<stem>_data\` 資料夾，再喺度執行主程式。
   - *ONRAM mode*（`--onram`）——零磁碟足跡：payload 直接經注入嘅 VFS hook DLL 由記憶體服務；只有主 EXE 會短暫寫到磁碟、喺程式退出時刪除。
+  - *抽檔行為*（`--extract once|always|hash`、disk mode）：`once`（預設）淨係喺 data dir 缺失時先抽；`always` 每次重抽；`hash` 逐檔比對 size＋CRC32、吻合就跳過。
+- **ONRAM-adv prototype**（`onramadv/`、實驗性）：EVB 型單 container in-process model——runtime 經 TLS callback 注入、喺原 entry point 行之前由記憶體服務 payload（零解壓、零 child process）。見 `onramadv/`。
 - **VFS hook**（Windows）：一個建基於 MinHook 嘅 DLL、注入到被打包嘅程式入面，將檔案開啟操作導向記憶體入面嘅 payload——程式讀數據檔時完全唔使碰磁碟。
 - **Icon：** packer 會將主 EXE 嘅 `RT_ICON`／`RT_GROUP_ICON` 同 manifest 注入 container 自己嘅 `.rsrc`，Explorer 會喺 container EXE 上面顯示程式 icon。
 - **位元數：** x86 同 x64 都支援（hook DLL 必須同被打包程式嘅位元數一致；loader 會將對應嘅 hook DLL 嵌入做 `RT_RCDATA`）。
@@ -17,7 +19,7 @@
 ## 用法
 
 ```
-7zbox64.exe pack <main.exe> <folder> -o <output.exe> [--loader <loader.exe>] [--onram] [--level N] [--delete-on-exit]
+7zbox64.exe pack <main.exe> <folder> -o <output.exe> [--loader <loader.exe>] [--onram] [--level N] [--delete-on-exit] [--no-aslr] [--extract once|always|hash]
 7zbox64.exe info <container.exe>
 ```
 
@@ -57,6 +59,7 @@ vfs/
   vfs_hook.rc      resource script、將 hook DLL 嵌入 loader
   include/         MinHook.h
   minhook/         vendored MinHook（＋HDE 反組譯器）
+onramadv/          實驗性 in-process runtime（rt2.c＋packer＋LZMA decoder＋測試）
 build*.sh/.bat     build scripts（Linux dev box／Windows host）
 tests/             小型測試程式（DLL 依賴、config 持久化）
 SPEC.md            設計規格書

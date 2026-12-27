@@ -16,6 +16,13 @@ EXE** with a high-compression 7z payload appended to the PE file.
   - *ONRAM mode* (`--onram`) — zero disk footprint: the payload is served
     straight from memory through an injected VFS hook DLL; only the main
     EXE is briefly written to disk and removed on exit.
+  - *Extraction behavior* (`--extract once|always|hash`, disk mode):
+    `once` (default) extracts only when the data dir is missing; `always`
+    re-extracts every run; `hash` skips per-file when size and CRC32 match.
+- **ONRAM-adv prototype** (`onramadv/`, experimental): an EVB-style
+  single-container in-process model — the runtime is injected as a TLS
+  callback that serves the payload from memory before the original entry
+  point runs (no extraction, no child process). See `onramadv/`.
 - **VFS hook** (Windows): a MinHook-based DLL injected into the packed
   program redirects file opens to the in-memory payload, so the app reads
   its data files without them ever touching the disk.
@@ -28,7 +35,7 @@ EXE** with a high-compression 7z payload appended to the PE file.
 ## Usage
 
 ```
-7zbox64.exe pack <main.exe> <folder> -o <output.exe> [--loader <loader.exe>] [--onram] [--level N] [--delete-on-exit]
+7zbox64.exe pack <main.exe> <folder> -o <output.exe> [--loader <loader.exe>] [--onram] [--level N] [--delete-on-exit] [--no-aslr] [--extract once|always|hash]
 7zbox64.exe info <container.exe>
 ```
 
@@ -70,6 +77,7 @@ vfs/
   vfs_hook.rc      resource script embedding the hook DLL into the loader
   include/         MinHook.h
   minhook/         vendored MinHook (+ HDE disassembler)
+onramadv/          experimental in-process runtime (rt2.c + packer + LZMA decoder + tests)
 build*.sh/.bat     build scripts (Linux dev box / Windows host)
 tests/             small test programs (DLL dependency, config persistence)
 SPEC.md            design specification
