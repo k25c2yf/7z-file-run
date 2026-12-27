@@ -321,6 +321,10 @@ static void MirrorLooseFiles(const wchar_t *dataDir, const wchar_t *exeDir) {
   do {
     if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
     if (wcscmp(fd.cFileName, MAIN_EXE_NAME) == 0) continue;  // launched separately
+    // Disk mode launches the main program as <stem>_main.exe; never mirror that
+    // launch copy back into exeDir either.
+    if (wcslen(fd.cFileName) > 9 &&
+        wcscmp(fd.cFileName + wcslen(fd.cFileName) - 9, L"_main.exe") == 0) continue;
     if (wcscmp(fd.cFileName, L".7zbox_ok") == 0) continue;    // internal marker
     wchar_t src[MAX_PATH * 2], dst[MAX_PATH * 2];
     swprintf(src, MAX_PATH * 2, L"%ls\\%ls", dataDir, fd.cFileName);
@@ -752,7 +756,13 @@ int main(int argc, char *argv[])
       SetEnvironmentVariableW(L"ZBOX_SAVEDIR", saveDir);
   }
   wchar_t mainExePath[MAX_PATH * 2];
-  swprintf(mainExePath, MAX_PATH * 2, L"%ls\\%ls", runDir, MAIN_EXE_NAME);
+  // Disk mode launches the main program under a per-container name
+  // (<stem>_main.exe) so two containers sharing a directory do not lock the same
+  // file. ONRAM keeps the reserved name (it is removed on exit either way).
+  if (onram)
+    swprintf(mainExePath, MAX_PATH * 2, L"%ls\\%ls", runDir, MAIN_EXE_NAME);
+  else
+    swprintf(mainExePath, MAX_PATH * 2, L"%ls\\%ls_main.exe", runDir, exeStem);
   if (!onram) {
     // Disk mode extracts the main program into dataDir; copy it to runDir so its
     // module directory is runDir.
