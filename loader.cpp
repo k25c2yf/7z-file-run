@@ -22,6 +22,7 @@
 #include "../../Common/StreamUtils.h"
 #include "7zIn.h"
 #include "7zDecode.h"
+#include "7zCrc.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -53,6 +54,8 @@ extern "C" const GUID IID_IUnknown =
 #define MAPPING_DEFAULT_FOLDER 1
 #define FLAG_DELETE_ON_EXIT    0x01u
 #define FLAG_ONRAM             0x02u
+#define FLAG_EXTRACT_ALWAYS    0x04u
+#define FLAG_EXTRACT_HASH      0x08u
 
 // ONRAM payload written next to the container EXE and read by the injected hook
 // DLL. Layout: "7ZBR" | uint32 count | repeated { uint32 nameLen, name bytes
@@ -328,6 +331,20 @@ static void MirrorLooseFiles(const wchar_t *dataDir, const wchar_t *exeDir) {
   } while (FindNextFileW(hFind, &fd));
   FindClose(hFind);
 }
+
+// Compute CRC32 of an existing file (for hash-check extraction mode).
+static bool ComputeFileCrc(const wchar_t *path, uint32_t *outCrc) {
+  FILE *f = _wfopen(path, L"rb");
+  if (!f) return false;
+  UInt32 crc = CRC_INIT_VAL;
+  unsigned char buf[1 << 16];
+  size_t n;
+  while ((n = fread(buf, 1, sizeof buf, f)) > 0)
+    crc = CrcUpdate(crc, buf, n);
+  fclose(f);
+  *outCrc = CRC_GET_DIGEST(crc);
+  return true;
+}
 #endif
 
 using namespace NArchive::N7z;
@@ -437,6 +454,8 @@ int main(int argc, char *argv[])
 
   bool deleteOnExit = (flags & FLAG_DELETE_ON_EXIT) != 0;
   bool onram = (flags & FLAG_ONRAM) != 0;
+  bool extractAlways = (flags & FLAG_EXTRACT_ALWAYS) != 0;
+  bool extractHash = (flags & FLAG_EXTRACT_HASH) != 0;
 
   // ONRAM payload (built in memory, written to disk after extraction).
   unsigned char *ramBlob = NULL;
@@ -448,7 +467,7 @@ int main(int argc, char *argv[])
   // creates the data directory at all: the main program is written straight into
   // exeDir and every other file is served from memory by the hook DLL.
   DWORD attr = GetFileAttributesW(dataDir);
-  bool needExtract = onram || (attr == INVALID_FILE_ATTRIBUTES);
+  bool needExtract = onram || extractAlways || extractHash || (attr == INVALID_FILE_ATTRIBUTES);
 
   if (needExtract) {
     // Create data directory (disk mode only; ONRAM keeps nothing on disk).
@@ -603,6 +622,20 @@ int main(int argc, char *argv[])
       wchar_t filePath[MAX_PATH * 2];
       swprintf(filePath, MAX_PATH * 2, L"%ls\\", dataDir);
       wcsncat(filePath, nameWide, MAX_PATH);
+
+      // Hash-check mode: skip extraction if the existing file already matches
+      // (size + CRC32). Only when the archive entry has a defined CRC.
+      if (extractHash && db.Files[i].CrcDefined) {
+        WIN32_FILE_ATTRIBUTE_DATA fad;
+        if (GetFileAttributesExW(filePath, GetFileExInfoStandard, &fad)) {
+          UInt64 esz = ((UInt64)fad.nFileSizeHigh << 32) | fad.nFileSizeLow;
+          if (esz == db.Files[i].Size) {
+            uint32_t ecrc = 0;
+            if (ComputeFileCrc(filePath, &ecrc) && ecrc == db.Files[i].Crc)
+              continue;  // already up to date
+          }
+        }
+      }
 
       // Create parent directories
       wchar_t dirPart[MAX_PATH * 2];

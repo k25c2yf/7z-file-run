@@ -31,6 +31,8 @@
 #define MAPPING_DEFAULT_FOLDER 1
 #define FLAG_DELETE_ON_EXIT    0x01u
 #define FLAG_ONRAM             0x02u
+#define FLAG_EXTRACT_ALWAYS    0x04u
+#define FLAG_EXTRACT_HASH      0x08u
 
 static uint32_t rd32(const unsigned char *p) {
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
@@ -513,6 +515,13 @@ static int cmd_pack(int argc, char **argv) {
         else if (!strcmp(argv[i], "--delete-on-exit")) flags |= FLAG_DELETE_ON_EXIT;
         else if (!strcmp(argv[i], "--onram")) flags |= FLAG_ONRAM;
         else if (!strcmp(argv[i], "--no-aslr")) no_aslr = 1;
+        else if (!strcmp(argv[i], "--extract") && i + 1 < argc) {
+            const char *mode = argv[++i];
+            if (!strcmp(mode, "once")) { /* default: no flag */ }
+            else if (!strcmp(mode, "always")) flags |= FLAG_EXTRACT_ALWAYS;
+            else if (!strcmp(mode, "hash")) flags |= FLAG_EXTRACT_HASH;
+            else { fprintf(stderr, "unknown --extract mode: %s (once|always|hash)\n", mode); return 2; }
+        }
         else if (!strcmp(argv[i], "--level") && i + 1 < argc) level = atoi(argv[++i]);
         else if (argv[i][0] != '-') {
             if (!main_exe) main_exe = argv[i];
@@ -520,7 +529,7 @@ static int cmd_pack(int argc, char **argv) {
         }
     }
     if (!main_exe || !folder || !out) {
-        fprintf(stderr, "usage: 7zbox pack <main.exe> <folder> -o <out.exe> --loader <loader.exe> [--delete-on-exit] [--onram] [--no-aslr] [--level N]\n");
+        fprintf(stderr, "usage: 7zbox pack <main.exe> <folder> -o <out.exe> --loader <loader.exe> [--delete-on-exit] [--onram] [--no-aslr] [--extract once|always|hash] [--level N]\n");
         return 2;
     }
     if (!loader) {
@@ -725,10 +734,11 @@ static int cmd_pack(int argc, char **argv) {
 
     printf("packed: %s\n", out);
     printf("  loader=%s  main=%s  folder=%s\n", loader, main_exe, folder);
-    printf("  pe_end=%llu  archive=%llu bytes  level=%d  delete_on_exit=%s  onram=%s\n",
+    printf("  pe_end=%llu  archive=%llu bytes  level=%d  delete_on_exit=%s  onram=%s  extract=%s\n",
            (unsigned long long)pe_end, (unsigned long long)arch_sz, level,
            (flags & FLAG_DELETE_ON_EXIT) ? "yes" : "no",
-           (flags & FLAG_ONRAM) ? "yes" : "no");
+           (flags & FLAG_ONRAM) ? "yes" : "no",
+           (flags & FLAG_EXTRACT_ALWAYS) ? "always" : (flags & FLAG_EXTRACT_HASH) ? "hash" : "once");
     return 0;
 }
 
@@ -752,6 +762,8 @@ static int cmd_info(int argc, char **argv) {
            rule == MAPPING_DEFAULT_FOLDER ? "DEFAULT FOLDER" : "?");
     printf("  delete_on_exit    : %s\n", (flags & FLAG_DELETE_ON_EXIT) ? "yes" : "no");
     printf("  onram             : %s\n", (flags & FLAG_ONRAM) ? "yes" : "no");
+    printf("  extract           : %s\n",
+           (flags & FLAG_EXTRACT_ALWAYS) ? "always" : (flags & FLAG_EXTRACT_HASH) ? "hash" : "once");
     printf("  pe_end            : %llu\n", (unsigned long long)mpe);
     printf("  archive offset    : %llu (size %llu)\n",
            (unsigned long long)aoff, (unsigned long long)asz);
