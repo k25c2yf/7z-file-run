@@ -120,31 +120,31 @@ static const wchar_t *g_str[3][S_COUNT] = {
     },
     { /* Traditional Chinese */
         L"7zBox - 將檔案封包成單一 EXE",
-        L"主程序:", L"輸出:", L"浏览...",
-        L"文件", L"记录", L"7zBox 檔案",
+        L"主程序:", L"輸出:", L"瀏覽...",
+        L"文件", L"記錄", L"7zBox 檔案",
         L"請拖放文件和文件夾到上方的清單。",
-        L"增加...", L"编辑", L"移除", L"文件选项", L"执行封包",
-        L"就绪。", L"封包中...", L"完成。", L"完成但有錯誤 - 請看記錄。",
-        L"文件(F)", L"语言(L)", L"帮助(H)", L"关于(A)",
-        L"选择主程序...", L"另存为...", L"退出",
-        L"增加文件...", L"增加文件夹...", L"使用说明...", L"关于 7zBox...",
-        L"捆绑的 7-Zip 授权...",
+        L"增加...", L"編輯", L"移除", L"文件選項", L"執行封包",
+        L"就緒。", L"封包中...", L"完成。", L"完成但有錯誤 - 請看記錄。",
+        L"文件(F)", L"語言(L)", L"說明(H)", L"關於(A)",
+        L"選擇主程序...", L"另存為...", L"退出",
+        L"增加文件...", L"增加文件夾...", L"使用說明...", L"關於 7zBox...",
+        L"捆綁的 7-Zip 授權...",
         L"請填寫：主程序與輸出 EXE。",
         L"檔案清單是空的。\n請用「增加...」或拖放文件加入。",
         L"無法讀取主程序，或此版本沒有\n對應位數的內嵌 loader。",
-        L"文件选项",
-        L"压缩等级:", L"抽档行为:",
+        L"文件選項",
+        L"壓縮等級:", L"抽檔行為:",
         L"once（僅首次抽檔）", L"always（每次抽檔）", L"hash（按校驗抽檔）",
-        L"ONRAM（零磁碟落地）", L"退出时删除",
+        L"ONRAM（零磁碟落地）", L"退出時刪除",
         L"No ASLR（清除 DYNAMIC_BASE）", L"確定", L"取消",
         L"重新命名虛擬路徑",
         L"1. 選擇主程序。\n"
         L"2. 用「增加...」或拖放加入文件／文件夾。\n"
-        L"3. 用「文件选项」調整選項。\n"
-        L"4. 撳「执行封包」。\n\n"
+        L"3. 用「文件選項」調整選項。\n"
+        L"4. 撳「執行封包」。\n\n"
         L"封包會將清單入面的檔案相對於主程序存放。",
         L"7zBox v1.0\nEnigma Virtual Box 型 EXE 打包器。\n\n"
-        L"捆绑 7-Zip（LGPL）- 見「捆绑的 7-Zip 授权」。\n"
+        L"捆綁 7-Zip（LGPL）- 見「捆綁的 7-Zip 授權」。\n"
         L"(c) k25c2yf - MITNC-1.0",
     },
     { /* Simplified Chinese */
@@ -1014,6 +1014,12 @@ static void browse_output(void) {
 static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_CREATE: {
+        /* Publish the handle before anything else: apply_lang() -> build_menu()
+         * calls SetMenu(g_hMain, ...), and g_hMain is only assigned once
+         * CreateWindowExW() returns, i.e. after this handler runs. Leaving it
+         * NULL here made SetMenu() fail and the whole menu bar (language
+         * switch, About) silently disappear. */
+        g_hMain = h;
         INITCOMMONCONTROLSEX icc;
         icc.dwSize = sizeof icc;
         icc.dwICC = ICC_TAB_CLASSES | ICC_TREEVIEW_CLASSES;
