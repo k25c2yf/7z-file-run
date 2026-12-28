@@ -27,6 +27,7 @@
 #include <commctrl.h>
 #include <commdlg.h>
 #include <shlobj.h>
+#include <uxtheme.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -725,10 +726,10 @@ static void open_options(void) {
     g_opt_hLevel = CreateWindowW(L"COMBOBOX", L"",
                   WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL,
                   130, 12, 70, 200, h, (HMENU)IDC_O_LEVEL, g_hinst, NULL);
-    for (int i = 0; i <= 9; i++) {
-        char s[4];
-        snprintf(s, sizeof s, "%d", i);
-        SendMessageW(g_opt_hLevel, CB_ADDSTRING, 0, (LPARAM)s);
+    {
+        static const wchar_t *lv[10] = { L"0",L"1",L"2",L"3",L"4",L"5",L"6",L"7",L"8",L"9" };
+        for (int i = 0; i <= 9; i++)
+            SendMessageW(g_opt_hLevel, CB_ADDSTRING, 0, (LPARAM)lv[i]);
     }
     SendMessageW(g_opt_hLevel, CB_SETCURSEL, g_opt_level, 0);
     CreateWindowW(L"STATIC", S(S_OPT_EXTRACT), WS_CHILD | WS_VISIBLE,
@@ -749,16 +750,22 @@ static void open_options(void) {
     g_opt_hNoaslr = CreateWindowW(L"BUTTON", S(S_OPT_NOASLR),
                   WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
                   12, 136, 300, 22, h, (HMENU)IDC_O_NOASLR, g_hinst, NULL);
-    if (g_opt_onram) SendMessageW(g_opt_hOnram, BM_SETCHECK, BST_CHECKED, 0);
-    if (g_opt_del)   SendMessageW(g_opt_hDel, BM_SETCHECK, BST_CHECKED, 0);
-    if (g_opt_noaslr) SendMessageW(g_opt_hNoaslr, BM_SETCHECK, BST_CHECKED, 0);
+    SendMessageW(g_opt_hOnram, BM_SETCHECK, g_opt_onram ? BST_CHECKED : BST_UNCHECKED, 0);
+    SendMessageW(g_opt_hDel, BM_SETCHECK, g_opt_del ? BST_CHECKED : BST_UNCHECKED, 0);
+    SendMessageW(g_opt_hNoaslr, BM_SETCHECK, g_opt_noaslr ? BST_CHECKED : BST_UNCHECKED, 0);
     CreateWindowW(L"BUTTON", S(S_BTN_OK), WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON,
                   80, 180, 80, 26, h, (HMENU)IDOK, g_hinst, NULL);
     CreateWindowW(L"BUTTON", S(S_CANCEL), WS_CHILD | WS_VISIBLE,
                   176, 180, 80, 26, h, (HMENU)IDCANCEL, g_hinst, NULL);
     {
         HWND c = GetWindow(h, GW_CHILD);
-        while (c) { SendMessageW(c, WM_SETFONT, (WPARAM)g_font, TRUE); c = GetWindow(c, GW_HWNDNEXT); }
+        while (c) {
+            /* Leave the combos on the default GUI font: applying the custom
+             * font makes the dropdown paint its text invisibly. */
+            if (c != g_opt_hLevel && c != g_opt_hExtract)
+                SendMessageW(c, WM_SETFONT, (WPARAM)g_font, TRUE);
+            c = GetWindow(c, GW_HWNDNEXT);
+        }
     }
     RECT rc;
     GetWindowRect(g_hMain, &rc);
@@ -769,10 +776,12 @@ static void open_options(void) {
     SetForegroundWindow(h);
     MSG m;
     while (!g_modal_done && GetMessageW(&m, NULL, 0, 0) > 0) {
-        if (m.hwnd == h || IsChild(h, m.hwnd)) {
-            TranslateMessage(&m);
-            DispatchMessageW(&m);
-        }
+        /* Dispatch everything, including messages for windows owned by other
+         * processes. The themed combo dropdown is rendered with help from
+         * UxTheme/DWM windows outside this process; dropping those messages
+         * leaves the popup blank. */
+        TranslateMessage(&m);
+        DispatchMessageW(&m);
     }
     EnableWindow(g_hMain, TRUE);
 }
