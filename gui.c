@@ -438,7 +438,10 @@ static HTREEITEM tree_add_entry(const wchar_t *vpath, const wchar_t *src) {
     ti.item.mask = TVIF_TEXT | TVIF_PARAM;
     ti.item.pszText = (wchar_t *)vpath;
     ti.item.lParam = (LPARAM)_wcsdup(src);
-    return TreeView_InsertItem(g_hTree, &ti);
+    HTREEITEM it = TreeView_InsertItem(g_hTree, &ti);
+    /* Root starts collapsed (TVS_HASBUTTONS); expand so new entries are visible. */
+    if (it) TreeView_Expand(g_hTree, g_hRoot, TVE_EXPAND);
+    return it;
 }
 
 static void tree_free_item_lparam(HTREEITEM it) {
