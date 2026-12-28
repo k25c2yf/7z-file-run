@@ -56,6 +56,16 @@ if not exist "%~dp0THIRD_PARTY_7ZIP.txt" (
     exit /b 1
 )
 echo 73 RCDATA "%SRC%THIRD_PARTY_7ZIP.txt" >> "%~dp0gui_res.rc"
+if not exist "%~dp0gui_icon.ico" (
+    echo ERROR: %~dp0gui_icon.ico missing
+    exit /b 1
+)
+echo 100 ICON "%SRC%gui_icon.ico" >> "%~dp0gui_res.rc"
+if not exist "%~dp0gui.manifest" (
+    echo ERROR: gui.manifest missing
+    exit /b 1
+)
+echo 1 24 "%SRC%gui.manifest" >> "%~dp0gui_res.rc"
 windres -O coff -o "%~dp0gui_res.o" "%~dp0gui_res.rc"
 if errorlevel 1 (
     echo ERROR: windres failed
@@ -63,7 +73,7 @@ if errorlevel 1 (
 )
 
 echo Building %OUT% with %CC%...
-%CC% -O2 -s -mwindows -o "%~dp0%OUT%" "%~dp0gui.c" "%~dp0gui_res.o" -lcomdlg32 -lshell32 -lgdi32 -luser32 -lole32
+%CC% -O2 -s -mwindows -o "%~dp0%OUT%" "%~dp0gui.c" "%~dp0gui_res.o" -lcomdlg32 -lshell32 -lgdi32 -luser32 -lole32 -lcomctl32
 if errorlevel 1 (
     echo ERROR: build failed
     exit /b 1

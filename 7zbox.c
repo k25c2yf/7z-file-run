@@ -67,6 +67,67 @@ static void make_unique_path(char *out, size_t n, const char *tmpdir, const char
 }
 static int copy_file_to(const char *src, const char *dst) { return CopyFileA(src, dst, FALSE) ? 0 : -1; }
 static void del_file(const char *p) { DeleteFileA(p); }
+
+/* ---- wide-path helpers for --manifest mode (CJK-safe) ---- */
+static int utf8_to_wide(wchar_t *out, size_t nout, const char *s) {
+    return MultiByteToWideChar(CP_UTF8, 0, s, -1, out, (int)nout) ? 0 : -1;
+}
+static int ensure_dir_w(const wchar_t *path) {
+    wchar_t buf[MAX_PATH * 2];
+    wcsncpy(buf, path, MAX_PATH * 2 - 1);
+    buf[MAX_PATH * 2 - 1] = 0;
+    for (wchar_t *p = buf + 1; *p; p++) {
+        if (*p == L'\\' || *p == L'/') { *p = 0; CreateDirectoryW(buf, NULL); *p = L'\\'; }
+    }
+    if (CreateDirectoryW(buf, NULL)) return 0;
+    return (GetLastError() == ERROR_ALREADY_EXISTS) ? 0 : -1;
+}
+static int copy_tree_w(const wchar_t *src, const wchar_t *dst) {
+    DWORD attr = GetFileAttributesW(src);
+    if (attr == INVALID_FILE_ATTRIBUTES) return -1;
+    if (!(attr & FILE_ATTRIBUTE_DIRECTORY))
+        return CopyFileW(src, dst, FALSE) ? 0 : -1;
+    if (ensure_dir_w(dst) != 0) return -1;
+    wchar_t pat[MAX_PATH * 2];
+    size_t l = wcslen(src);
+    if (l + 3 >= sizeof pat / sizeof pat[0]) return -1;
+    wcscpy(pat, src);
+    if (l && pat[l - 1] != L'\\' && pat[l - 1] != L'/') wcscat(pat, L"\\");
+    wcscat(pat, L"*");
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW(pat, &fd);
+    if (h == INVALID_HANDLE_VALUE) return -1;
+    int rc = 0;
+    do {
+        if (!wcscmp(fd.cFileName, L".") || !wcscmp(fd.cFileName, L"..")) continue;
+        wchar_t sp[MAX_PATH * 2], dp[MAX_PATH * 2];
+        swprintf(sp, MAX_PATH * 2, L"%s\\%s", src, fd.cFileName);
+        swprintf(dp, MAX_PATH * 2, L"%s\\%s", dst, fd.cFileName);
+        if (copy_tree_w(sp, dp) != 0) rc = -1;
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+    return rc;
+}
+static void del_tree_w(const wchar_t *path) {
+    wchar_t pat[MAX_PATH * 2];
+    size_t l = wcslen(path);
+    if (l + 3 >= sizeof pat / sizeof pat[0]) return;
+    wcscpy(pat, path);
+    wcscat(pat, L"\\*");
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW(pat, &fd);
+    if (h != INVALID_HANDLE_VALUE) {
+        do {
+            if (!wcscmp(fd.cFileName, L".") || !wcscmp(fd.cFileName, L"..")) continue;
+            wchar_t sp[MAX_PATH * 2];
+            swprintf(sp, MAX_PATH * 2, L"%s\\%s", path, fd.cFileName);
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) del_tree_w(sp);
+            else DeleteFileW(sp);
+        } while (FindNextFileW(h, &fd));
+        FindClose(h);
+    }
+    RemoveDirectoryW(path);
+}
 /* Run 7z.exe directly (no cmd.exe shell): avoids a console-window flash when
  * the packer runs inside the GUI (a process with no console), and avoids
  * shell quoting issues. 7z's own output is discarded, as with ">nul". */
@@ -504,14 +565,99 @@ static unsigned char *make_merged_rsrc(const unsigned char *loader, size_t llen,
     return build_rsrc(leaves, n, new_va, out_len);
 }
 
+/* ---- --manifest mode: pack an explicit file list instead of a folder ----
+ * Manifest: UTF-8 text, one entry per line: virtual_path<TAB>source_path.
+ * virtual_path is relative to the container root (backslashes); source_path
+ * is an absolute path to a file or directory (directories are copied
+ * recursively). Entries are staged into a temp dir, which is then packed
+ * exactly like a folder. Used by the GUI's file-list tab. */
+#ifdef _WIN32
+static int build_stage_from_manifest(const char *manifest, const char *stage_dir) {
+    uint64_t len = 0;
+    unsigned char *buf = slurp(manifest, &len);
+    if (!buf) { fprintf(stderr, "cannot read manifest %s\n", manifest); return -1; }
+    wchar_t wstage[MAX_PATH * 2];
+    if (utf8_to_wide(wstage, MAX_PATH * 2, stage_dir) != 0) { free(buf); return -1; }
+    int rc = 0;
+    const char *p = (const char *)buf;
+    while (*p) {
+        const char *nl = strchr(p, '\n');
+        size_t linelen = nl ? (size_t)(nl - p) : strlen(p);
+        char *line = (char *)malloc(linelen + 1);
+        if (!line) { rc = -1; break; }
+        memcpy(line, p, linelen);
+        line[linelen] = 0;
+        p = nl ? nl + 1 : p + linelen;
+        size_t ll = strlen(line);
+        while (ll && (line[ll - 1] == '\r' || line[ll - 1] == ' ')) line[--ll] = 0;
+        char *tab = strchr(line, '\t');
+        if (!tab || !line[0] || !tab[1]) { free(line); continue; }
+        *tab = 0;
+        wchar_t wvirt[MAX_PATH * 2], wsrc[MAX_PATH * 2];
+        if (utf8_to_wide(wvirt, MAX_PATH * 2, line) == 0 &&
+            utf8_to_wide(wsrc, MAX_PATH * 2, tab + 1) == 0) {
+            wchar_t dst[MAX_PATH * 2];
+            swprintf(dst, MAX_PATH * 2, L"%s\\%s", wstage, wvirt);
+            if (copy_tree_w(wsrc, dst) != 0) {
+                fprintf(stderr, "manifest: failed to stage [%ls] from [%ls]\n", wvirt, wsrc);
+                rc = -1;
+            }
+        } else {
+            fprintf(stderr, "manifest: bad line (encoding?)\n");
+            rc = -1;
+        }
+        free(line);
+        if (rc) break;
+    }
+    free(buf);
+    return rc;
+}
+#else
+static int build_stage_from_manifest(const char *manifest, const char *stage_dir) {
+    FILE *fp = fopen(manifest, "rb");
+    if (!fp) { fprintf(stderr, "cannot read manifest %s\n", manifest); return -1; }
+    char line[8192];
+    int rc = 0;
+    while (fgets(line, sizeof line, fp)) {
+        char *nl = strchr(line, '\n'); if (nl) *nl = 0;
+        nl = strchr(line, '\r'); if (nl) *nl = 0;
+        char *tab = strchr(line, '\t');
+        if (!tab || !line[0] || !tab[1]) continue;
+        *tab = 0;
+        const char *virt = line, *src = tab + 1;
+        char vdir[4096];
+        snprintf(vdir, sizeof vdir, "%s", virt);
+        char *slash = strrchr(vdir, '/');
+        if (slash) *slash = 0; else strcpy(vdir, ".");
+        char cmd[8192];
+        struct stat st;
+        if (stat(src, &st) == 0 && S_ISDIR(st.st_mode))
+            snprintf(cmd, sizeof cmd, "mkdir -p \"%s/%s\" && cp -r \"%s/.\" \"%s/%s/\"",
+                     stage_dir, virt, src, stage_dir, virt);
+        else
+            snprintf(cmd, sizeof cmd, "mkdir -p \"%s/%s\" && cp \"%s\" \"%s/%s\"",
+                     stage_dir, vdir, src, stage_dir, virt);
+        if (system(cmd) != 0) {
+            fprintf(stderr, "manifest: failed to stage %s\n", src);
+            rc = -1;
+            break;
+        }
+    }
+    fclose(fp);
+    return rc;
+}
+#endif
+
 static int cmd_pack(int argc, char **argv) {
     const char *main_exe = NULL, *folder = NULL, *out = NULL, *loader = NULL;
+    const char *manifest = NULL;
     uint32_t flags = 0;
     int level = 7;
     int no_aslr = 0;
     for (int i = 0; i < argc; i++) {
         if (!strcmp(argv[i], "-o") && i + 1 < argc) out = argv[++i];
         else if (!strcmp(argv[i], "--loader") && i + 1 < argc) loader = argv[++i];
+        else if (!strcmp(argv[i], "--manifest") && i + 1 < argc) manifest = argv[++i];
         else if (!strcmp(argv[i], "--delete-on-exit")) flags |= FLAG_DELETE_ON_EXIT;
         else if (!strcmp(argv[i], "--onram")) flags |= FLAG_ONRAM;
         else if (!strcmp(argv[i], "--no-aslr")) no_aslr = 1;
@@ -528,8 +674,8 @@ static int cmd_pack(int argc, char **argv) {
             else if (!folder) folder = argv[i];
         }
     }
-    if (!main_exe || !folder || !out) {
-        fprintf(stderr, "usage: 7zbox pack <main.exe> <folder> -o <out.exe> --loader <loader.exe> [--delete-on-exit] [--onram] [--no-aslr] [--extract once|always|hash] [--level N]\n");
+    if (!main_exe || !out || (!folder && !manifest)) {
+        fprintf(stderr, "usage: 7zbox pack <main.exe> <folder|--manifest <file>> -o <out.exe> --loader <loader.exe> [--delete-on-exit] [--onram] [--no-aslr] [--extract once|always|hash] [--level N]\n");
         return 2;
     }
     if (!loader) {
@@ -553,6 +699,30 @@ static int cmd_pack(int argc, char **argv) {
 #ifndef _WIN32
     char cmd[4096];
 #endif
+
+    /* manifest mode: stage the listed files into a temp dir and pack that */
+    char *stage_dir = NULL;
+    if (manifest) {
+        stage_dir = (char *)malloc(1024);
+        if (!stage_dir) { fprintf(stderr, "out of memory\n"); return 1; }
+        make_unique_path(stage_dir, 1024, tmpdir, "7zbox_stage_");
+#ifdef _WIN32
+        { wchar_t ws[MAX_PATH * 2]; if (utf8_to_wide(ws, MAX_PATH * 2, stage_dir) == 0) CreateDirectoryW(ws, NULL); }
+#else
+        { char c[1024]; snprintf(c, sizeof c, "mkdir -p \"%s\"", stage_dir); if (system(c) != 0) { free(stage_dir); return 1; } }
+#endif
+        if (build_stage_from_manifest(manifest, stage_dir) != 0) {
+#ifdef _WIN32
+            { wchar_t ws[MAX_PATH * 2]; if (utf8_to_wide(ws, MAX_PATH * 2, stage_dir) == 0) del_tree_w(ws); }
+#else
+            { char c[1024]; snprintf(c, sizeof c, "rm -rf \"%s\"", stage_dir); if (system(c)) {} }
+#endif
+            free(stage_dir);
+            return 1;
+        }
+        del_file(manifest);   /* one-shot: the GUI's temp manifest is consumed */
+        folder = stage_dir;
+    }
 
     /* stage main exe into the folder as __7zbox_main.exe */
     char staged[1024];
@@ -590,6 +760,14 @@ static int cmd_pack(int argc, char **argv) {
     if (getenv("ZBOX_DEBUG")) fprintf(stderr, "cmd=[%s] rc=%d\n", cmd, rc);
 #endif
     del_file(staged);
+    if (stage_dir) {
+#ifdef _WIN32
+        { wchar_t ws[MAX_PATH * 2]; if (utf8_to_wide(ws, MAX_PATH * 2, stage_dir) == 0) del_tree_w(ws); }
+#else
+        { char c[1024]; snprintf(c, sizeof c, "rm -rf \"%s\"", stage_dir); if (system(c)) {} }
+#endif
+        free(stage_dir);
+    }
     if (rc != 0) { fprintf(stderr, "7z archive failed\n"); return 1; }
 
     uint64_t arch_sz;
@@ -777,7 +955,7 @@ static int cmd_info(int argc, char **argv) {
 int main(int argc, char **argv) {
     if (argc < 2) {
         fprintf(stderr, "7zbox — EVB-style EXE packer (M2)\n"
-                        "usage: 7zbox pack <main.exe> <folder> -o <out.exe> --loader <loader.exe> [--delete-on-exit] [--onram] [--no-aslr] [--level N]\n"
+                        "usage: 7zbox pack <main.exe> <folder|--manifest <file>> -o <out.exe> --loader <loader.exe> [--delete-on-exit] [--onram] [--no-aslr] [--level N]\n"
                         "       7zbox info <out.exe>\n");
         return 2;
     }

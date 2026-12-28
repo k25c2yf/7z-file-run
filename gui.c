@@ -1,5 +1,5 @@
 /*
- * 7zBox GUI — Win32 front-end for the 7zBox packer (M5).
+ * 7zBox GUI — Win32 front-end for the 7zBox packer (M5, EVB-style layout).
  *
  * Single-EXE design: this file #includes 7zbox.c so the GUI binary contains
  * the packer (cmd_pack / cmd_info) directly. Launched with CLI arguments it
@@ -7,12 +7,16 @@
  * also makes headless testing easy.
  *
  * Build (host):  build_gui.bat [x64|x86]
- * Requires:      MinGW-w64; 7z.exe on PATH at pack time.
+ * Requires:      MinGW-w64; 7z.exe on PATH at pack time (or embedded copy).
  *
- * Both loader stubs are embedded in this EXE as RCDATA (id 32 = 32-bit,
- * id 64 = 64-bit; see build_gui.bat), so the GUI is a single portable EXE:
- * the matching loader is extracted to a temp file at pack time and no
- * loader32/64.exe has to sit next to it.
+ * Embedded resources (see build_gui.bat):
+ *   RCDATA 32/64 = loader32/64.exe, 71/72 = 7z.exe/7z.dll, 73 = 7-Zip license
+ *   ICON 100     = application icon (gui_icon.ico)
+ *
+ * Layout follows Enigma Virtual Box: menu bar (File / Language / Help /
+ * About), main-EXE + output rows, a tabbed pane (file list tree / log),
+ * and a Pack button at the bottom right. The file list is packed via the
+ * packer's --manifest mode (virtual path -> source path pairs).
  */
 #ifdef _WIN32
 #define UNICODE
@@ -20,6 +24,7 @@
 #endif
 
 #include <windows.h>
+#include <commctrl.h>
 #include <commdlg.h>
 #include <shlobj.h>
 #include <stdio.h>
@@ -37,29 +42,162 @@
 /* ---- control IDs ---- */
 #define IDC_MAIN_EDIT   1001
 #define IDC_MAIN_BROWSE 1002
-#define IDC_FOLDER_EDIT 1003
-#define IDC_FOLDER_BRW  1004
-#define IDC_OUT_EDIT    1005
-#define IDC_OUT_BROWSE  1006
-#define IDC_LOADER_EDIT 1007
-#define IDC_LOADER_BRW  1008
-#define IDC_ONRAM       1009
-#define IDC_DELETE      1010
-#define IDC_LEVEL       1011
-#define IDC_PACK        1012
-#define IDC_INFO        1013
-#define IDC_LOG         1014
-#define IDC_STATUS      1015
-#define IDC_ABOUT       1016
-#define IDC_NOASLR      1017
+#define IDC_OUT_EDIT    1003
+#define IDC_OUT_BROWSE  1004
+#define IDC_TAB         1005
+#define IDC_TREE        1006
+#define IDC_HINT        1007
+#define IDC_ADD         1008
+#define IDC_EDIT        1009
+#define IDC_REMOVE      1010
+#define IDC_OPTS        1011
+#define IDC_LOG         1012
+#define IDC_STATUS      1013
+#define IDC_PACK        1014
+
+/* ---- menu command IDs ---- */
+#define IDM_SELMAIN   300
+#define IDM_SAVEAS    301
+#define IDM_EXIT      302
+#define IDM_LANG_EN   310
+#define IDM_LANG_TW   311
+#define IDM_LANG_CN   312
+#define IDM_ADDFILE   320
+#define IDM_ADDFOLDER 321
+#define IDM_HELPUSE   330
+#define IDM_ABOUTBOX  340
+#define IDM_LICENSE   341
 
 #define WM_RUN_DONE (WM_APP + 1)
 
+/* ---- language ---- */
+enum {
+    S_TITLE, S_MAIN, S_OUT, S_BROWSE, S_TAB_FILES, S_TAB_LOG, S_ROOT, S_HINT,
+    S_ADD, S_EDIT, S_REMOVE, S_OPTS, S_PACK, S_READY, S_PACKING, S_DONE, S_FAILED,
+    S_M_FILE, S_M_LANG, S_M_HELP, S_M_ABOUT,
+    S_MI_SELMAIN, S_MI_SAVEAS, S_MI_EXIT,
+    S_MI_ADDFILE, S_MI_ADDFOLDER, S_MI_HELPUSE, S_MI_ABOUTBOX, S_MI_LICENSE,
+    S_WARN_FILL, S_WARN_NOFILES, S_WARN_LOADER,
+    S_OPTS_TITLE, S_OPT_LEVEL, S_OPT_EXTRACT, S_OPT_ONCE, S_OPT_ALWAYS, S_OPT_HASH,
+    S_OPT_ONRAM, S_OPT_DEL, S_OPT_NOASLR, S_BTN_OK, S_CANCEL, S_RENAME,
+    S_HELP_TEXT, S_ABOUT_TEXT,
+    S_COUNT
+};
+
+static int g_lang = 1; /* 0 = English, 1 = Traditional Chinese, 2 = Simplified */
+
+static const wchar_t *g_str[3][S_COUNT] = {
+    { /* English */
+        L"7zBox - pack files into one EXE",
+        L"Main EXE:", L"Output:", L"Browse...",
+        L"Files", L"Log", L"7zBox Files",
+        L"Drag files and folders into the list above.",
+        L"Add...", L"Edit", L"Remove", L"File Options", L"Pack",
+        L"Ready.", L"Packing...", L"Done.", L"Finished with errors - see log.",
+        L"File(F)", L"Language(L)", L"Help(H)", L"About(A)",
+        L"Select main EXE...", L"Save as...", L"Exit",
+        L"Add file(s)...", L"Add folder...", L"Usage...", L"About 7zBox...",
+        L"Bundled 7-Zip license...",
+        L"Please fill in: main EXE and output EXE.",
+        L"The file list is empty.\nUse \"Add...\" or drag files into the list.",
+        L"Cannot read the main EXE, or this build has no\nembedded loader for its bitness.",
+        L"File Options",
+        L"Compression level:", L"Extract mode:",
+        L"once (extract only if missing)", L"always (re-extract every run)",
+        L"hash (re-extract on change)",
+        L"ONRAM (zero disk footprint)", L"Delete on exit",
+        L"No ASLR (clear DYNAMIC_BASE)", L"OK", L"Cancel",
+        L"Rename virtual path",
+        L"1. Select the main EXE.\n"
+        L"2. Add files/folders with \"Add...\" or drag & drop.\n"
+        L"3. Tune options via \"File Options\".\n"
+        L"4. Click \"Pack\".\n\n"
+        L"The container keeps the listed files next to the main EXE.",
+        L"7zBox v1.0\nEnigma Virtual Box style EXE packer.\n\n"
+        L"Bundles 7-Zip (LGPL) - see \"Bundled 7-Zip license\".\n"
+        L"(c) k25c2yf - MITNC-1.0",
+    },
+    { /* Traditional Chinese */
+        L"7zBox - 將檔案封包成單一 EXE",
+        L"主程序:", L"輸出:", L"浏览...",
+        L"文件", L"记录", L"7zBox 檔案",
+        L"請拖放文件和文件夾到上方的清單。",
+        L"增加...", L"编辑", L"移除", L"文件选项", L"执行封包",
+        L"就绪。", L"封包中...", L"完成。", L"完成但有錯誤 - 請看記錄。",
+        L"文件(F)", L"语言(L)", L"帮助(H)", L"关于(A)",
+        L"选择主程序...", L"另存为...", L"退出",
+        L"增加文件...", L"增加文件夹...", L"使用说明...", L"关于 7zBox...",
+        L"捆绑的 7-Zip 授权...",
+        L"請填寫：主程序與輸出 EXE。",
+        L"檔案清單是空的。\n請用「增加...」或拖放文件加入。",
+        L"無法讀取主程序，或此版本沒有\n對應位數的內嵌 loader。",
+        L"文件选项",
+        L"压缩等级:", L"抽档行为:",
+        L"once（僅首次抽檔）", L"always（每次抽檔）", L"hash（按校驗抽檔）",
+        L"ONRAM（零磁碟落地）", L"退出时删除",
+        L"No ASLR（清除 DYNAMIC_BASE）", L"確定", L"取消",
+        L"重新命名虛擬路徑",
+        L"1. 選擇主程序。\n"
+        L"2. 用「增加...」或拖放加入文件／文件夾。\n"
+        L"3. 用「文件选项」調整選項。\n"
+        L"4. 撳「执行封包」。\n\n"
+        L"封包會將清單入面的檔案相對於主程序存放。",
+        L"7zBox v1.0\nEnigma Virtual Box 型 EXE 打包器。\n\n"
+        L"捆绑 7-Zip（LGPL）- 見「捆绑的 7-Zip 授权」。\n"
+        L"(c) k25c2yf - MITNC-1.0",
+    },
+    { /* Simplified Chinese */
+        L"7zBox - 将文件封包成单一 EXE",
+        L"主程序:", L"输出:", L"浏览...",
+        L"文件", L"记录", L"7zBox 文件",
+        L"请拖放文件和文件夹到上方的列表。",
+        L"增加...", L"编辑", L"移除", L"文件选项", L"执行封包",
+        L"就绪。", L"封包中...", L"完成。", L"完成但有错误 - 请看记录。",
+        L"文件(F)", L"语言(L)", L"帮助(H)", L"关于(A)",
+        L"选择主程序...", L"另存为...", L"退出",
+        L"增加文件...", L"增加文件夹...", L"使用说明...", L"关于 7zBox...",
+        L"捆绑的 7-Zip 授权...",
+        L"请填写：主程序与输出 EXE。",
+        L"文件列表是空的。\n请用「增加...」或拖放文件加入。",
+        L"无法读取主程序，或此版本没有\n对应位数的内嵌 loader。",
+        L"文件选项",
+        L"压缩等级:", L"抽档行为:",
+        L"once（仅首次抽档）", L"always（每次抽档）", L"hash（按校验抽档）",
+        L"ONRAM（零磁盘落地）", L"退出时删除",
+        L"No ASLR（清除 DYNAMIC_BASE）", L"确定", L"取消",
+        L"重新命名虚拟路径",
+        L"1. 选择主程序。\n"
+        L"2. 用「增加...」或拖放加入文件／文件夹。\n"
+        L"3. 用「文件选项」调整选项。\n"
+        L"4. 点「执行封包」。\n\n"
+        L"封包会将列表中的文件相对于主程序存放。",
+        L"7zBox v1.0\nEnigma Virtual Box 型 EXE 打包器。\n\n"
+        L"捆绑 7-Zip（LGPL）- 见「捆绑的 7-Zip 授权」。\n"
+        L"(c) k25c2yf - MITNC-1.0",
+    },
+};
+
+#define S(id) (g_str[g_lang][id])
+
+/* ---- globals ---- */
 static HFONT g_font = NULL;
 static HINSTANCE g_hinst = NULL;
 static HWND g_hMain = NULL;
 static int g_busy = 0;
 static char g_logpath[512];   /* set by run_async, read by WM_RUN_DONE */
+
+static HWND g_hTree = NULL, g_hTab = NULL;
+static HTREEITEM g_hRoot = NULL;
+static HWND g_hLblMain = NULL, g_hLblOut = NULL;
+static HWND g_hBrowseMain = NULL, g_hBrowseOut = NULL;
+static HWND g_hMainEdit = NULL, g_hOutEdit = NULL;
+static HWND g_hHint = NULL, g_hAdd = NULL, g_hEdit = NULL, g_hRem = NULL, g_hOpts = NULL;
+static HWND g_hLog = NULL, g_hStatus = NULL, g_hPack = NULL;
+
+/* file-options dialog state */
+static int g_opt_level = 7;    /* 0..9 */
+static int g_opt_extract = 0;  /* 0=once 1=always 2=hash */
+static int g_opt_onram = 0, g_opt_del = 0, g_opt_noaslr = 0;
 
 /* ---- small helpers ---- */
 
@@ -87,42 +225,28 @@ static int pe_machine(const char *path) {
     return m;
 }
 
-/* Directory part of a path (in place, keeps trailing backslash). */
-static void dir_of(char *p) {
-    char *s = strrchr(p, '\\');
-    if (!s) s = strrchr(p, '/');
-    if (s) { s[1] = 0; return; }
-    p[0] = 0;
-}
-
-/* File stem of a path (basename without extension). */
-static void stem_of(char *out, size_t n, const char *p) {
-    const char *base = strrchr(p, '\\');
-    base = base ? base + 1 : p;
-    base = strrchr(p, '/') && (strrchr(p, '/') > base) ? strrchr(p, '/') + 1 : base;
-    snprintf(out, n, "%s", base);
-    char *dot = strrchr(out, '.');
-    if (dot && dot != out) *dot = 0;
-}
-
 static void set_text(HWND h, const wchar_t *s) { SetWindowTextW(h, s); }
-
 static void get_text(HWND h, wchar_t *buf, size_t n) { GetWindowTextW(h, buf, (int)n); }
 
 static void log_append(const wchar_t *s) {
-    HWND h = GetDlgItem(g_hMain, IDC_LOG);
-    if (!h) return;
-    int len = GetWindowTextLengthW(h);
-    SendMessageW(h, EM_SETSEL, len, len);
-    SendMessageW(h, EM_REPLACESEL, 0, (LPARAM)s);
-    SendMessageW(h, EM_SCROLLCARET, 0, 0);
+    if (!g_hLog) return;
+    int len = GetWindowTextLengthW(g_hLog);
+    SendMessageW(g_hLog, EM_SETSEL, len, len);
+    SendMessageW(g_hLog, EM_REPLACESEL, 0, (LPARAM)s);
+    SendMessageW(g_hLog, EM_SCROLLCARET, 0, 0);
 }
 
 static void set_status(const wchar_t *s) {
-    set_text(GetDlgItem(g_hMain, IDC_STATUS), s);
+    if (g_hStatus) set_text(g_hStatus, s);
 }
 
-/* ---- worker thread: run cmd_pack / cmd_info with output captured ---- */
+static char *dup_a(const wchar_t *w) {
+    char *s = (char *)malloc(MAX_PATH * 2 + 2);
+    w2a(s, MAX_PATH * 2 + 2, w);
+    return s;
+}
+
+/* ---- worker thread: run the packer as a child process with output captured ---- */
 
 typedef struct {
     int kind;          /* 0 = pack, 1 = info */
@@ -202,9 +326,8 @@ static void run_async(int kind, int argc, char **argv) {
              "7zbox_gui_log_%lu.txt", (unsigned long)GetCurrentProcessId());
     snprintf(g_logpath, sizeof g_logpath, "%s", job->logpath);
     g_busy = 1;
-    EnableWindow(GetDlgItem(g_hMain, IDC_PACK), FALSE);
-    EnableWindow(GetDlgItem(g_hMain, IDC_INFO), FALSE);
-    set_status(kind == 0 ? L"Packing..." : L"Reading info...");
+    EnableWindow(g_hPack, FALSE);
+    set_status(S(S_PACKING));
     CreateThread(NULL, 0, run_thread, job, 0, NULL);
 }
 
@@ -213,11 +336,10 @@ static void free_job_argv(int argc, char **argv) {
     free(argv);
 }
 
-/* ---- embedded loaders ---- */
+/* ---- embedded resources ---- */
 
 /* Extract the embedded loader for the given PE machine (0x014c / 0x8664) to a
- * temp file and return its path. The loaders are compiled into this EXE, so
- * nothing external is needed. Returns 1 on success. */
+ * temp file and return its path. Returns 1 on success. */
 static int extract_embedded_loader(int machine, wchar_t *out, size_t outc) {
     int id = (machine == 0x014c) ? 32 : (machine == 0x8664) ? 64 : 0;
     if (!id) return 0;
@@ -231,7 +353,7 @@ static int extract_embedded_loader(int machine, wchar_t *out, size_t outc) {
     GetTempPathW(MAX_PATH, tmp);
     swprintf(out, outc, L"%ls7zbox_loader_%d.exe", tmp, id);
     HANDLE hf = CreateFileW(out, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
-                             FILE_ATTRIBUTE_NORMAL, NULL);
+                            FILE_ATTRIBUTE_NORMAL, NULL);
     if (hf == INVALID_HANDLE_VALUE) return 0;
     DWORD wr = 0;
     WriteFile(hf, p, sz, &wr, NULL);
@@ -249,7 +371,7 @@ static int extract_rcdata_to(int id, const wchar_t *path) {
     void *p = hg ? LockResource(hg) : NULL;
     if (!p || !sz) return 0;
     HANDLE hf = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
-                             FILE_ATTRIBUTE_NORMAL, NULL);
+                            FILE_ATTRIBUTE_NORMAL, NULL);
     if (hf == INVALID_HANDLE_VALUE) return 0;
     DWORD wr = 0;
     WriteFile(hf, p, sz, &wr, NULL);
@@ -259,8 +381,7 @@ static int extract_rcdata_to(int id, const wchar_t *path) {
 }
 
 /* Unpack the embedded 7-Zip (7z.exe + 7z.dll) into a temp dir and point the
- * packer at it, so packing works with no 7-Zip installation. 7z.exe loads
- * 7z.dll from its own directory, so the two must stay together. */
+ * packer at it, so packing works with no 7-Zip installation. */
 static void setup_embedded_7z(void) {
     wchar_t tmp[MAX_PATH];
     GetTempPathW(MAX_PATH, tmp);
@@ -272,299 +393,6 @@ static void setup_embedded_7z(void) {
     swprintf(dll, MAX_PATH, L"%ls\\7z.dll", dir);
     if (extract_rcdata_to(71, exe) && extract_rcdata_to(72, dll))
         w2a(g_7z_dir, sizeof g_7z_dir, dir);
-}
-
-/* ---- browse handlers ---- */
-
-static void auto_output_for(const wchar_t *main_exe_w) {
-    wchar_t out[MAX_PATH];
-    wcscpy(out, main_exe_w);
-    wchar_t *dot = wcsrchr(out, L'.');
-    if (dot) *dot = 0;
-    wcscat(out, L"_boxed.exe");
-    set_text(GetDlgItem(g_hMain, IDC_OUT_EDIT), out);
-}
-
-static void browse_main_exe(void) {
-    wchar_t file[MAX_PATH] = L"";
-    OPENFILENAMEW ofn;
-    memset(&ofn, 0, sizeof ofn);
-    ofn.lStructSize = sizeof ofn;
-    ofn.hwndOwner = g_hMain;
-    ofn.lpstrFilter = L"Executable (*.exe)\0*.exe\0All files (*.*)\0*.*\0";
-    ofn.lpstrFile = file;
-    ofn.nMaxFile = MAX_PATH;
-    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
-    if (GetOpenFileNameW(&ofn)) {
-        set_text(GetDlgItem(g_hMain, IDC_MAIN_EDIT), file);
-        auto_output_for(file);
-    }
-}
-
-static void browse_folder(void) {
-    BROWSEINFOW bi;
-    memset(&bi, 0, sizeof bi);
-    bi.hwndOwner = g_hMain;
-    bi.lpszTitle = L"Select the program folder";
-    bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
-    LPITEMIDLIST pidl = SHBrowseForFolderW(&bi);
-    if (pidl) {
-        wchar_t path[MAX_PATH];
-        if (SHGetPathFromIDListW(pidl, path))
-            set_text(GetDlgItem(g_hMain, IDC_FOLDER_EDIT), path);
-        CoTaskMemFree(pidl);
-    }
-}
-
-static void browse_output(void) {
-    wchar_t file[MAX_PATH] = L"";
-    /* Pre-fill from the main exe name if present. */
-    wchar_t mainw[MAX_PATH];
-    get_text(GetDlgItem(g_hMain, IDC_MAIN_EDIT), mainw, MAX_PATH);
-    if (mainw[0]) {
-        wcscpy(file, mainw);
-        wchar_t *dot = wcsrchr(file, L'.');
-        if (dot) *dot = 0;
-        wcscat(file, L"_boxed.exe");
-    }
-    OPENFILENAMEW ofn;
-    memset(&ofn, 0, sizeof ofn);
-    ofn.lStructSize = sizeof ofn;
-    ofn.hwndOwner = g_hMain;
-    ofn.lpstrFilter = L"Executable (*.exe)\0*.exe\0";
-    ofn.lpstrFile = file;
-    ofn.nMaxFile = MAX_PATH;
-    ofn.lpstrDefExt = L"exe";
-    ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST;
-    if (GetSaveFileNameW(&ofn))
-        set_text(GetDlgItem(g_hMain, IDC_OUT_EDIT), file);
-}
-
-/* ---- pack / info handlers ---- */
-
-static char *dup_a(const wchar_t *w) {
-    char *s = (char *)malloc(MAX_PATH * 2 + 2);
-    w2a(s, MAX_PATH * 2 + 2, w);
-    return s;
-}
-
-static void do_pack(void) {
-    wchar_t mainw[MAX_PATH], folderw[MAX_PATH], outw[MAX_PATH];
-    get_text(GetDlgItem(g_hMain, IDC_MAIN_EDIT), mainw, MAX_PATH);
-    get_text(GetDlgItem(g_hMain, IDC_FOLDER_EDIT), folderw, MAX_PATH);
-    get_text(GetDlgItem(g_hMain, IDC_OUT_EDIT), outw, MAX_PATH);
-
-    if (!mainw[0] || !folderw[0] || !outw[0]) {
-        MessageBoxW(g_hMain, L"Please fill in: main EXE, folder, and output EXE.",
-                    L"7zBox", MB_ICONWARNING);
-        return;
-    }
-    /* Pick the embedded loader that matches the main EXE's bitness and write
-     * it to a temp file; the packer embeds that loader as the container's
-     * outer PE. No external loader32/64.exe is needed. */
-    char maina[1024];
-    w2a(maina, sizeof maina, mainw);
-    int machine = pe_machine(maina);
-    wchar_t loaderw[MAX_PATH];
-    if ((machine != 0x014c && machine != 0x8664) ||
-        !extract_embedded_loader(machine, loaderw, MAX_PATH)) {
-        MessageBoxW(g_hMain, L"Cannot read the main EXE, or this build has no\n"
-                             L"embedded loader for its bitness.",
-                    L"7zBox", MB_ICONWARNING);
-        return;
-    }
-
-    int level = (int)SendMessageW(GetDlgItem(g_hMain, IDC_LEVEL), CB_GETCURSEL, 0, 0);
-    if (level < 0) level = 7;
-
-    int onram = IsDlgButtonChecked(g_hMain, IDC_ONRAM) == BST_CHECKED;
-    int del = IsDlgButtonChecked(g_hMain, IDC_DELETE) == BST_CHECKED;
-    int noaslr = IsDlgButtonChecked(g_hMain, IDC_NOASLR) == BST_CHECKED;
-
-    /* argv: pack <main> <folder> -o <out> --loader <loader> [--level N] [--onram] [--delete-on-exit] [--no-aslr] */
-    int n = 13;
-    char **argv = (char **)malloc(sizeof(char *) * (size_t)n);
-    int k = 0;
-    argv[k++] = dup_a(L"pack");
-    argv[k++] = dup_a(mainw);
-    argv[k++] = dup_a(folderw);
-    argv[k++] = dup_a(L"-o");
-    argv[k++] = dup_a(outw);
-    argv[k++] = dup_a(L"--loader");
-    argv[k++] = dup_a(loaderw);
-    {
-        wchar_t lv[8];
-        swprintf(lv, 8, L"%d", level);
-        argv[k++] = dup_a(L"--level");
-        argv[k++] = dup_a(lv);
-    }
-    if (onram) argv[k++] = dup_a(L"--onram");
-    if (del) argv[k++] = dup_a(L"--delete-on-exit");
-    if (noaslr) argv[k++] = dup_a(L"--no-aslr");
-
-    run_async(0, k, argv);
-}
-
-/* Show the bundled 7-Zip license (RCDATA id 73). Binary redistribution of
- * 7-Zip must reproduce this text; embedding it keeps the single EXE compliant
- * on its own. */
-static void show_about(void) {
-    HRSRC hr = FindResourceW(NULL, MAKEINTRESOURCEW(73), RT_RCDATA);
-    HGLOBAL hg = hr ? LoadResource(NULL, hr) : NULL;
-    DWORD sz = hr ? SizeofResource(NULL, hr) : 0;
-    const char *p = (hg && sz) ? (const char *)LockResource(hg) : NULL;
-    if (!p) {
-        MessageBoxW(g_hMain, L"7-Zip license text is not embedded in this build.",
-                    L"7zBox", MB_ICONWARNING);
-        return;
-    }
-    int n = MultiByteToWideChar(CP_UTF8, 0, p, (int)sz, NULL, 0);
-    wchar_t *w = (wchar_t *)malloc(((size_t)n + 1) * sizeof(wchar_t));
-    if (!w) return;
-    MultiByteToWideChar(CP_UTF8, 0, p, (int)sz, w, n);
-    w[n] = 0;
-    MessageBoxW(g_hMain, w, L"7zBox - bundled 7-Zip license", MB_OK);
-    free(w);
-}
-
-static void do_info(void) {
-    wchar_t outw[MAX_PATH];
-    get_text(GetDlgItem(g_hMain, IDC_OUT_EDIT), outw, MAX_PATH);
-    if (!outw[0]) {
-        MessageBoxW(g_hMain, L"Pick the container EXE to inspect (output field).",
-                    L"7zBox", MB_ICONWARNING);
-        return;
-    }
-    char **argv = (char **)malloc(sizeof(char *) * 2);
-    argv[0] = dup_a(L"info");
-    argv[1] = dup_a(outw);
-    run_async(1, 2, argv);
-}
-
-/* ---- window procedure ---- */
-
-static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
-    switch (msg) {
-    case WM_CREATE: {
-        HFONT f = g_font;
-        /* Row 1: main exe */
-        CreateWindowW(L"STATIC", L"Main EXE:", WS_CHILD | WS_VISIBLE,
-                      12, 16, 80, 20, h, NULL, g_hinst, NULL);
-        CreateWindowW(L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL,
-                      96, 12, 440, 24, h, (HMENU)IDC_MAIN_EDIT, g_hinst, NULL);
-        CreateWindowW(L"BUTTON", L"Browse...", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-                      544, 12, 92, 24, h, (HMENU)IDC_MAIN_BROWSE, g_hinst, NULL);
-        /* Row 2: folder */
-        CreateWindowW(L"STATIC", L"Folder:", WS_CHILD | WS_VISIBLE,
-                      12, 48, 80, 20, h, NULL, g_hinst, NULL);
-        CreateWindowW(L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL,
-                      96, 44, 440, 24, h, (HMENU)IDC_FOLDER_EDIT, g_hinst, NULL);
-        CreateWindowW(L"BUTTON", L"Browse...", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-                      544, 44, 92, 24, h, (HMENU)IDC_FOLDER_BRW, g_hinst, NULL);
-        /* Row 3: output */
-        CreateWindowW(L"STATIC", L"Output EXE:", WS_CHILD | WS_VISIBLE,
-                      12, 80, 80, 20, h, NULL, g_hinst, NULL);
-        CreateWindowW(L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL,
-                      96, 76, 440, 24, h, (HMENU)IDC_OUT_EDIT, g_hinst, NULL);
-        CreateWindowW(L"BUTTON", L"Save as...", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-                      544, 76, 92, 24, h, (HMENU)IDC_OUT_BROWSE, g_hinst, NULL);
-        /* Row 4: options (the loader is embedded, so there is no loader row) */
-        CreateWindowW(L"BUTTON", L"ONRAM (zero disk footprint)",
-                      WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
-                      96, 110, 220, 22, h, (HMENU)IDC_ONRAM, g_hinst, NULL);
-        CreateWindowW(L"BUTTON", L"Delete on exit",
-                      WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
-                      324, 110, 140, 22, h, (HMENU)IDC_DELETE, g_hinst, NULL);
-        CreateWindowW(L"STATIC", L"Level:", WS_CHILD | WS_VISIBLE,
-                      472, 112, 40, 20, h, NULL, g_hinst, NULL);
-        HWND lvl = CreateWindowW(L"COMBOBOX", L"",
-                      WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL,
-                      512, 108, 64, 200, h, (HMENU)IDC_LEVEL, g_hinst, NULL);
-        for (int i = 0; i <= 9; i++) {
-            char s[4];
-            snprintf(s, sizeof s, "%d", i);
-            SendMessageW(lvl, CB_ADDSTRING, 0, (LPARAM)s);
-        }
-        SendMessageW(lvl, CB_SETCURSEL, 7, 0);
-        /* Row 5: No-ASLR option */
-        CreateWindowW(L"BUTTON", L"No ASLR (clear DYNAMIC_BASE)",
-                      WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
-                      96, 140, 250, 22, h, (HMENU)IDC_NOASLR, g_hinst, NULL);
-        /* Row 6: actions */
-        CreateWindowW(L"BUTTON", L"Pack", WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON,
-                      96, 170, 120, 28, h, (HMENU)IDC_PACK, g_hinst, NULL);
-        CreateWindowW(L"BUTTON", L"Info", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-                      228, 170, 90, 28, h, (HMENU)IDC_INFO, g_hinst, NULL);
-        CreateWindowW(L"BUTTON", L"About / 7-Zip license", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-                      328, 170, 170, 28, h, (HMENU)IDC_ABOUT, g_hinst, NULL);
-        CreateWindowW(L"STATIC", L"Ready.", WS_CHILD | WS_VISIBLE | SS_LEFT,
-                      12, 204, 624, 18, h, (HMENU)IDC_STATUS, g_hinst, NULL);
-        /* Log */
-        CreateWindowW(L"EDIT", L"",
-                      WS_CHILD | WS_VISIBLE | WS_BORDER | ES_MULTILINE |
-                      ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL,
-                      12, 226, 624, 300, h, (HMENU)IDC_LOG, g_hinst, NULL);
-        /* Apply font */
-        {
-            HWND c = GetWindow(h, GW_CHILD);
-            while (c) {
-                SendMessageW(c, WM_SETFONT, (WPARAM)f, TRUE);
-                c = GetWindow(c, GW_HWNDNEXT);
-            }
-        }
-        return 0;
-    }
-    case WM_COMMAND: {
-        int id = LOWORD(wp);
-        switch (id) {
-        case IDC_MAIN_BROWSE: browse_main_exe(); return 0;
-        case IDC_FOLDER_BRW:  browse_folder();   return 0;
-        case IDC_OUT_BROWSE:  browse_output();   return 0;
-        case IDC_PACK:        do_pack();         return 0;
-        case IDC_INFO:        do_info();         return 0;
-        case IDC_ABOUT:       show_about();      return 0;
-        }
-        return 0;
-    }
-    case WM_RUN_DONE: {
-        int rc = (int)(intptr_t)wp;
-        g_busy = 0;
-        EnableWindow(GetDlgItem(h, IDC_PACK), TRUE);
-        EnableWindow(GetDlgItem(h, IDC_INFO), TRUE);
-        /* Read the captured output file and append it to the log. */
-        wchar_t logp[MAX_PATH];
-        a2w(logp, MAX_PATH, g_logpath);
-        FILE *fp = _wfopen(logp, L"rb");
-        if (fp) {
-            char abuf[1024 * 16];
-            wchar_t buf[1024 * 16];
-            size_t got = fread(abuf, 1, sizeof abuf - 1, fp);
-            abuf[got] = 0;
-            fclose(fp);
-            if (got) {
-                /* The packer writes ANSI (ACP) bytes; convert for display. */
-                MultiByteToWideChar(CP_ACP, 0, abuf, (int)got, buf, (int)(sizeof buf / sizeof buf[0]) - 1);
-                wchar_t hdr[128];
-                swprintf(hdr, 128, L"\r\n--- %s (exit %d) ---\r\n",
-                         rc == 0 ? L"OK" : L"FAILED", rc);
-                log_append(hdr);
-                log_append(buf);
-            }
-        }
-        /* Keep the log file for debugging (named ..._keep.txt). */
-        {
-            wchar_t keep[MAX_PATH];
-            swprintf(keep, MAX_PATH, L"%s_keep", logp);
-            MoveFileW(logp, keep);
-        }
-        set_status(rc == 0 ? L"Done." : L"Finished with errors - see log.");
-        return 0;
-    }
-    case WM_DESTROY:
-        PostQuitMessage(0);
-        return 0;
-    }
-    return DefWindowProcW(h, msg, wp, lp);
 }
 
 /* Locate 7z.exe and make sure it is on PATH (the GUI may be launched from
@@ -599,10 +427,760 @@ static void ensure_7z_on_path(void) {
     }
 }
 
+/* ---- file list tree ---- */
+
+static HTREEITEM tree_add_entry(const wchar_t *vpath, const wchar_t *src) {
+    TVINSERTSTRUCT ti;
+    memset(&ti, 0, sizeof ti);
+    ti.hParent = g_hRoot;
+    ti.hInsertAfter = TVI_LAST;
+    ti.item.mask = TVIF_TEXT | TVIF_PARAM;
+    ti.item.pszText = (wchar_t *)vpath;
+    ti.item.lParam = (LPARAM)_wcsdup(src);
+    return TreeView_InsertItem(g_hTree, &ti);
+}
+
+static void tree_free_item_lparam(HTREEITEM it) {
+    TVITEMW t;
+    memset(&t, 0, sizeof t);
+    t.mask = TVIF_PARAM;
+    t.hItem = it;
+    if (TreeView_GetItem(g_hTree, &t) && t.lParam) free((void *)t.lParam);
+}
+
+/* Collect child entries into vp[]/src[] arrays. Returns count. */
+static int tree_collect(wchar_t (*vp)[260], wchar_t (*src)[MAX_PATH * 2], int max) {
+    int n = 0;
+    for (HTREEITEM c = TreeView_GetChild(g_hTree, g_hRoot); c && n < max;
+         c = TreeView_GetNextSibling(g_hTree, c)) {
+        TVITEMW t;
+        memset(&t, 0, sizeof t);
+        t.mask = TVIF_TEXT | TVIF_PARAM;
+        t.hItem = c;
+        t.pszText = vp[n];
+        t.cchTextMax = 260;
+        TreeView_GetItem(g_hTree, &t);
+        if (t.lParam) wcscpy(src[n], (wchar_t *)t.lParam);
+        else src[n][0] = 0;
+        n++;
+    }
+    return n;
+}
+
+static void tree_clear_all(void) {
+    for (HTREEITEM c = TreeView_GetChild(g_hTree, g_hRoot); c; ) {
+        HTREEITEM nx = TreeView_GetNextSibling(g_hTree, c);
+        tree_free_item_lparam(c);
+        TreeView_DeleteItem(g_hTree, c);
+        c = nx;
+    }
+}
+
+/* ---- add files / folder ---- */
+
+static void add_files_dialog(void) {
+    static wchar_t buf[65536];
+    memset(buf, 0, sizeof buf);
+    OPENFILENAMEW ofn;
+    memset(&ofn, 0, sizeof ofn);
+    ofn.lStructSize = sizeof ofn;
+    ofn.hwndOwner = g_hMain;
+    ofn.lpstrFilter = L"All files (*.*)\0*.*\0";
+    ofn.lpstrFile = buf;
+    ofn.nMaxFile = (DWORD)(sizeof buf / sizeof buf[0]);
+    ofn.Flags = OFN_ALLOWMULTISELECT | OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
+    if (!GetOpenFileNameW(&ofn)) return;
+    wchar_t *p = buf;
+    DWORD fa = GetFileAttributesW(p);
+    if (fa != INVALID_FILE_ATTRIBUTES && (fa & FILE_ATTRIBUTE_DIRECTORY)) {
+        p += wcslen(p) + 1;
+        while (*p) {
+            wchar_t full[MAX_PATH * 2];
+            swprintf(full, MAX_PATH * 2, L"%s\\%s", buf, p);
+            const wchar_t *b = wcsrchr(full, L'\\');
+            b = b ? b + 1 : full;
+            tree_add_entry(b, full);
+            p += wcslen(p) + 1;
+        }
+    } else if (*p) {
+        const wchar_t *b = wcsrchr(p, L'\\');
+        b = b ? b + 1 : p;
+        tree_add_entry(b, p);
+    }
+}
+
+static void add_folder_dialog(void) {
+    BROWSEINFOW bi;
+    memset(&bi, 0, sizeof bi);
+    bi.hwndOwner = g_hMain;
+    bi.lpszTitle = S(S_MI_ADDFOLDER);
+    bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
+    LPITEMIDLIST pidl = SHBrowseForFolderW(&bi);
+    if (!pidl) return;
+    wchar_t path[MAX_PATH * 2];
+    if (SHGetPathFromIDListW(pidl, path)) {
+        const wchar_t *b = wcsrchr(path, L'\\');
+        b = b ? b + 1 : path;
+        tree_add_entry(b, path);
+    }
+    CoTaskMemFree(pidl);
+}
+
+static int prompt_run(const wchar_t *title, const wchar_t *label,
+                      wchar_t *init, int initcap);
+
+static void btn_add(void) {
+    HMENU m = CreatePopupMenu();
+    AppendMenuW(m, MF_STRING, IDM_ADDFILE, S(S_MI_ADDFILE));
+    AppendMenuW(m, MF_STRING, IDM_ADDFOLDER, S(S_MI_ADDFOLDER));
+    POINT pt;
+    GetCursorPos(&pt);
+    SetForegroundWindow(g_hMain);
+    int cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, g_hMain, NULL);
+    DestroyMenu(m);
+    if (cmd == IDM_ADDFILE) add_files_dialog();
+    else if (cmd == IDM_ADDFOLDER) add_folder_dialog();
+}
+
+static void btn_edit(void) {
+    HTREEITEM sel = TreeView_GetSelection(g_hTree);
+    if (!sel || sel == g_hRoot) return;
+    wchar_t cur[260] = L"";
+    TVITEMW t;
+    memset(&t, 0, sizeof t);
+    t.mask = TVIF_TEXT;
+    t.hItem = sel;
+    t.pszText = cur;
+    t.cchTextMax = 260;
+    TreeView_GetItem(g_hTree, &t);
+    wchar_t out[260];
+    wcscpy(out, cur);
+    if (prompt_run(S(S_RENAME), cur, out, 260)) {
+        TVITEMW s;
+        memset(&s, 0, sizeof s);
+        s.mask = TVIF_TEXT;
+        s.hItem = sel;
+        s.pszText = out;
+        TreeView_SetItem(g_hTree, &s);
+    }
+}
+
+static void btn_remove(void) {
+    HTREEITEM sel = TreeView_GetSelection(g_hTree);
+    if (!sel || sel == g_hRoot) return;
+    tree_free_item_lparam(sel);
+    TreeView_DeleteItem(g_hTree, sel);
+}
+
+/* ---- generic modal runner + prompt dialog ---- */
+
+static int g_modal_done = 0;
+static int g_prompt_ok = 0;
+static wchar_t g_prompt_init[260];
+static HWND g_prompt_edit = NULL;
+static wchar_t *init_buf = NULL;
+
+static LRESULT CALLBACK PromptProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+    case WM_COMMAND:
+        if (LOWORD(wp) == IDOK) {
+            GetWindowTextW(g_prompt_edit, g_prompt_init, 260);
+            wcscpy(init_buf, g_prompt_init);
+            g_prompt_ok = 1;
+            g_modal_done = 1;
+            DestroyWindow(h);
+            return 0;
+        }
+        if (LOWORD(wp) == IDCANCEL) {
+            g_prompt_ok = 0;
+            g_modal_done = 1;
+            DestroyWindow(h);
+            return 0;
+        }
+        break;
+    case WM_CLOSE:
+        g_prompt_ok = 0;
+        g_modal_done = 1;
+        DestroyWindow(h);
+        return 0;
+    }
+    return DefWindowProcW(h, msg, wp, lp);
+}
+
+/* Show a small modal prompt. Returns 1 if OK. `init` is the initial text
+ * (in/out buffer). */
+static int prompt_run(const wchar_t *title, const wchar_t *label,
+                      wchar_t *init, int initcap) {
+    (void)label;
+    static int registered = 0;
+    if (!registered) {
+        WNDCLASSW wc;
+        memset(&wc, 0, sizeof wc);
+        wc.lpfnWndProc = PromptProc;
+        wc.hInstance = g_hinst;
+        wc.hCursor = LoadCursor(NULL, IDC_ARROW);
+        wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
+        wc.lpszClassName = L"7zBoxPrompt";
+        if (RegisterClassW(&wc)) registered = 1;
+    }
+    wcscpy(g_prompt_init, init);
+    init_buf = init;
+    g_modal_done = 0;
+    g_prompt_ok = 0;
+    HWND h = CreateWindowExW(0, L"7zBoxPrompt", title,
+                             WS_POPUP | WS_CAPTION | WS_SYSMENU,
+                             0, 0, 340, 120, g_hMain, NULL, g_hinst, NULL);
+    if (!h) return 0;
+    CreateWindowW(L"STATIC", label, WS_CHILD | WS_VISIBLE,
+                  12, 10, 310, 18, h, NULL, g_hinst, NULL);
+    g_prompt_edit = CreateWindowW(L"EDIT", g_prompt_init,
+                  WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL,
+                  12, 32, 310, 24, h, NULL, g_hinst, NULL);
+    CreateWindowW(L"BUTTON", S(S_BTN_OK), WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON,
+                  80, 68, 80, 26, h, (HMENU)IDOK, g_hinst, NULL);
+    CreateWindowW(L"BUTTON", S(S_CANCEL), WS_CHILD | WS_VISIBLE,
+                  176, 68, 80, 26, h, (HMENU)IDCANCEL, g_hinst, NULL);
+    {
+        HWND c = GetWindow(h, GW_CHILD);
+        while (c) { SendMessageW(c, WM_SETFONT, (WPARAM)g_font, TRUE); c = GetWindow(c, GW_HWNDNEXT); }
+    }
+    RECT rc;
+    GetWindowRect(g_hMain, &rc);
+    SetWindowPos(h, NULL, rc.left + (rc.right - rc.left - 340) / 2,
+                 rc.top + (rc.bottom - rc.top - 120) / 2, 0, 0, SWP_NOSIZE | SWP_NOZORDER);
+    EnableWindow(g_hMain, FALSE);
+    ShowWindow(h, SW_SHOW);
+    SetForegroundWindow(h);
+    SetFocus(g_prompt_edit);
+    MSG m;
+    while (!g_modal_done && GetMessageW(&m, NULL, 0, 0) > 0) {
+        if (m.hwnd == h || IsChild(h, m.hwnd)) {
+            TranslateMessage(&m);
+            DispatchMessageW(&m);
+        }
+    }
+    EnableWindow(g_hMain, TRUE);
+    return g_prompt_ok && g_prompt_init[0] != 0;
+}
+
+/* ---- file options dialog ---- */
+
+#define IDC_O_LEVEL   1101
+#define IDC_O_EXTRACT 1102
+#define IDC_O_ONRAM   1103
+#define IDC_O_DEL     1104
+#define IDC_O_NOASLR  1105
+
+static HWND g_opt_hLevel = NULL, g_opt_hExtract = NULL;
+static HWND g_opt_hOnram = NULL, g_opt_hDel = NULL, g_opt_hNoaslr = NULL;
+
+static LRESULT CALLBACK OptProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+    case WM_COMMAND:
+        if (LOWORD(wp) == IDOK) {
+            g_opt_level = (int)SendMessageW(g_opt_hLevel, CB_GETCURSEL, 0, 0);
+            if (g_opt_level < 0) g_opt_level = 7;
+            g_opt_extract = (int)SendMessageW(g_opt_hExtract, CB_GETCURSEL, 0, 0);
+            if (g_opt_extract < 0) g_opt_extract = 0;
+            g_opt_onram = IsDlgButtonChecked(h, IDC_O_ONRAM) == BST_CHECKED;
+            g_opt_del   = IsDlgButtonChecked(h, IDC_O_DEL) == BST_CHECKED;
+            g_opt_noaslr = IsDlgButtonChecked(h, IDC_O_NOASLR) == BST_CHECKED;
+            g_modal_done = 1;
+            DestroyWindow(h);
+            return 0;
+        }
+        if (LOWORD(wp) == IDCANCEL) {
+            g_modal_done = 1;
+            DestroyWindow(h);
+            return 0;
+        }
+        break;
+    case WM_CLOSE:
+        g_modal_done = 1;
+        DestroyWindow(h);
+        return 0;
+    }
+    return DefWindowProcW(h, msg, wp, lp);
+}
+
+static void open_options(void) {
+    static int registered = 0;
+    if (!registered) {
+        WNDCLASSW wc;
+        memset(&wc, 0, sizeof wc);
+        wc.lpfnWndProc = OptProc;
+        wc.hInstance = g_hinst;
+        wc.hCursor = LoadCursor(NULL, IDC_ARROW);
+        wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
+        wc.lpszClassName = L"7zBoxOpt";
+        if (RegisterClassW(&wc)) registered = 1;
+    }
+    g_modal_done = 0;
+    HWND h = CreateWindowExW(0, L"7zBoxOpt", S(S_OPTS_TITLE),
+                             WS_POPUP | WS_CAPTION | WS_SYSMENU,
+                             0, 0, 340, 240, g_hMain, NULL, g_hinst, NULL);
+    if (!h) return;
+    CreateWindowW(L"STATIC", S(S_OPT_LEVEL), WS_CHILD | WS_VISIBLE,
+                  12, 16, 110, 20, h, NULL, g_hinst, NULL);
+    g_opt_hLevel = CreateWindowW(L"COMBOBOX", L"",
+                  WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL,
+                  130, 12, 70, 200, h, (HMENU)IDC_O_LEVEL, g_hinst, NULL);
+    for (int i = 0; i <= 9; i++) {
+        char s[4];
+        snprintf(s, sizeof s, "%d", i);
+        SendMessageW(g_opt_hLevel, CB_ADDSTRING, 0, (LPARAM)s);
+    }
+    SendMessageW(g_opt_hLevel, CB_SETCURSEL, g_opt_level, 0);
+    CreateWindowW(L"STATIC", S(S_OPT_EXTRACT), WS_CHILD | WS_VISIBLE,
+                  12, 48, 110, 20, h, NULL, g_hinst, NULL);
+    g_opt_hExtract = CreateWindowW(L"COMBOBOX", L"",
+                  WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL,
+                  130, 44, 200, 200, h, (HMENU)IDC_O_EXTRACT, g_hinst, NULL);
+    SendMessageW(g_opt_hExtract, CB_ADDSTRING, 0, (LPARAM)S(S_OPT_ONCE));
+    SendMessageW(g_opt_hExtract, CB_ADDSTRING, 0, (LPARAM)S(S_OPT_ALWAYS));
+    SendMessageW(g_opt_hExtract, CB_ADDSTRING, 0, (LPARAM)S(S_OPT_HASH));
+    SendMessageW(g_opt_hExtract, CB_SETCURSEL, g_opt_extract, 0);
+    g_opt_hOnram = CreateWindowW(L"BUTTON", S(S_OPT_ONRAM),
+                  WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
+                  12, 84, 300, 22, h, (HMENU)IDC_O_ONRAM, g_hinst, NULL);
+    g_opt_hDel = CreateWindowW(L"BUTTON", S(S_OPT_DEL),
+                  WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
+                  12, 110, 300, 22, h, (HMENU)IDC_O_DEL, g_hinst, NULL);
+    g_opt_hNoaslr = CreateWindowW(L"BUTTON", S(S_OPT_NOASLR),
+                  WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
+                  12, 136, 300, 22, h, (HMENU)IDC_O_NOASLR, g_hinst, NULL);
+    if (g_opt_onram) SendMessageW(g_opt_hOnram, BM_SETCHECK, BST_CHECKED, 0);
+    if (g_opt_del)   SendMessageW(g_opt_hDel, BM_SETCHECK, BST_CHECKED, 0);
+    if (g_opt_noaslr) SendMessageW(g_opt_hNoaslr, BM_SETCHECK, BST_CHECKED, 0);
+    CreateWindowW(L"BUTTON", S(S_BTN_OK), WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON,
+                  80, 180, 80, 26, h, (HMENU)IDOK, g_hinst, NULL);
+    CreateWindowW(L"BUTTON", S(S_CANCEL), WS_CHILD | WS_VISIBLE,
+                  176, 180, 80, 26, h, (HMENU)IDCANCEL, g_hinst, NULL);
+    {
+        HWND c = GetWindow(h, GW_CHILD);
+        while (c) { SendMessageW(c, WM_SETFONT, (WPARAM)g_font, TRUE); c = GetWindow(c, GW_HWNDNEXT); }
+    }
+    RECT rc;
+    GetWindowRect(g_hMain, &rc);
+    SetWindowPos(h, NULL, rc.left + (rc.right - rc.left - 340) / 2,
+                 rc.top + (rc.bottom - rc.top - 240) / 2, 0, 0, SWP_NOSIZE | SWP_NOZORDER);
+    EnableWindow(g_hMain, FALSE);
+    ShowWindow(h, SW_SHOW);
+    SetForegroundWindow(h);
+    MSG m;
+    while (!g_modal_done && GetMessageW(&m, NULL, 0, 0) > 0) {
+        if (m.hwnd == h || IsChild(h, m.hwnd)) {
+            TranslateMessage(&m);
+            DispatchMessageW(&m);
+        }
+    }
+    EnableWindow(g_hMain, TRUE);
+}
+
+/* ---- pack ---- */
+
+static void do_pack(void) {
+    wchar_t mainw[MAX_PATH], outw[MAX_PATH];
+    get_text(g_hMainEdit, mainw, MAX_PATH);
+    get_text(g_hOutEdit, outw, MAX_PATH);
+    if (!mainw[0] || !outw[0]) {
+        MessageBoxW(g_hMain, S(S_WARN_FILL), L"7zBox", MB_ICONWARNING);
+        return;
+    }
+    static wchar_t vp[512][260];
+    static wchar_t src[512][MAX_PATH * 2];
+    int n = tree_collect(vp, src, 512);
+    if (n == 0) {
+        MessageBoxW(g_hMain, S(S_WARN_NOFILES), L"7zBox", MB_ICONWARNING);
+        return;
+    }
+    /* Write the manifest (UTF-8, no BOM): one "virtual path \t source" per line.
+     * The packer stages these into a temp dir and packs that. */
+    wchar_t mfp[MAX_PATH];
+    GetTempPathW(MAX_PATH, mfp);
+    wchar_t mfn[MAX_PATH];
+    swprintf(mfn, MAX_PATH, L"%ls7zbox_manifest_%lu.txt", mfp,
+             (unsigned long)GetCurrentProcessId());
+    FILE *f = _wfopen(mfn, L"wb");
+    if (!f) {
+        MessageBoxW(g_hMain, S(S_WARN_FILL), L"7zBox", MB_ICONWARNING);
+        return;
+    }
+    for (int i = 0; i < n; i++) {
+        int l1 = WideCharToMultiByte(CP_UTF8, 0, vp[i], -1, NULL, 0, NULL, NULL);
+        int l2 = WideCharToMultiByte(CP_UTF8, 0, src[i], -1, NULL, 0, NULL, NULL);
+        char *u1 = (char *)malloc((size_t)l1);
+        char *u2 = (char *)malloc((size_t)l2);
+        WideCharToMultiByte(CP_UTF8, 0, vp[i], -1, u1, l1, NULL, NULL);
+        WideCharToMultiByte(CP_UTF8, 0, src[i], -1, u2, l2, NULL, NULL);
+        fprintf(f, "%s\t%s\n", u1, u2);
+        free(u1);
+        free(u2);
+    }
+    fclose(f);
+
+    /* Pick the embedded loader matching the main EXE's bitness. */
+    char maina[1024];
+    w2a(maina, sizeof maina, mainw);
+    int machine = pe_machine(maina);
+    wchar_t loaderw[MAX_PATH];
+    if ((machine != 0x014c && machine != 0x8664) ||
+        !extract_embedded_loader(machine, loaderw, MAX_PATH)) {
+        DeleteFileW(mfn);
+        MessageBoxW(g_hMain, S(S_WARN_LOADER), L"7zBox", MB_ICONWARNING);
+        return;
+    }
+
+    char **argv = (char **)malloc(sizeof(char *) * 20);
+    int k = 0;
+    argv[k++] = dup_a(L"pack");
+    argv[k++] = dup_a(mainw);
+    argv[k++] = dup_a(L"--manifest");
+    argv[k++] = dup_a(mfn);
+    argv[k++] = dup_a(L"-o");
+    argv[k++] = dup_a(outw);
+    argv[k++] = dup_a(L"--loader");
+    argv[k++] = dup_a(loaderw);
+    argv[k++] = dup_a(L"--level");
+    {
+        char lv[8];
+        snprintf(lv, sizeof lv, "%d", g_opt_level);
+        argv[k++] = _strdup(lv);
+    }
+    argv[k++] = dup_a(L"--extract");
+    argv[k++] = dup_a(g_opt_extract == 1 ? L"always" : g_opt_extract == 2 ? L"hash" : L"once");
+    if (g_opt_onram) argv[k++] = dup_a(L"--onram");
+    if (g_opt_del)   argv[k++] = dup_a(L"--delete-on-exit");
+    if (g_opt_noaslr) argv[k++] = dup_a(L"--no-aslr");
+
+    run_async(0, k, argv);
+}
+
+/* ---- about / license / help ---- */
+
+/* Show the bundled 7-Zip license (RCDATA id 73). */
+static void show_license(void) {
+    HRSRC hr = FindResourceW(NULL, MAKEINTRESOURCEW(73), RT_RCDATA);
+    HGLOBAL hg = hr ? LoadResource(NULL, hr) : NULL;
+    DWORD sz = hr ? SizeofResource(NULL, hr) : 0;
+    const char *p = (hg && sz) ? (const char *)LockResource(hg) : NULL;
+    if (!p) {
+        MessageBoxW(g_hMain, L"7-Zip license text is not embedded in this build.",
+                    L"7zBox", MB_ICONWARNING);
+        return;
+    }
+    int n = MultiByteToWideChar(CP_UTF8, 0, p, (int)sz, NULL, 0);
+    wchar_t *w = (wchar_t *)malloc(((size_t)n + 1) * sizeof(wchar_t));
+    if (!w) return;
+    MultiByteToWideChar(CP_UTF8, 0, p, (int)sz, w, n);
+    w[n] = 0;
+    MessageBoxW(g_hMain, w, S(S_MI_LICENSE), MB_OK);
+    free(w);
+}
+
+static void show_aboutbox(void) {
+    MessageBoxW(g_hMain, S(S_ABOUT_TEXT), S(S_MI_ABOUTBOX), MB_OK | MB_ICONINFORMATION);
+}
+
+static void show_help(void) {
+    MessageBoxW(g_hMain, S(S_HELP_TEXT), S(S_MI_HELPUSE), MB_OK | MB_ICONINFORMATION);
+}
+
+/* ---- menu / language ---- */
+
+static void build_menu(void) {
+    HMENU m = CreateMenu();
+    HMENU f = CreatePopupMenu();
+    AppendMenuW(f, MF_STRING, IDM_SELMAIN, S(S_MI_SELMAIN));
+    AppendMenuW(f, MF_STRING, IDM_SAVEAS, S(S_MI_SAVEAS));
+    AppendMenuW(f, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(f, MF_STRING, IDM_EXIT, S(S_MI_EXIT));
+    AppendMenuW(m, MF_POPUP, (UINT_PTR)f, S(S_M_FILE));
+    HMENU l = CreatePopupMenu();
+    AppendMenuW(l, MF_STRING, IDM_LANG_EN, L"English");
+    AppendMenuW(l, MF_STRING, IDM_LANG_TW, L"繁體中文");
+    AppendMenuW(l, MF_STRING, IDM_LANG_CN, L"简体中文");
+    AppendMenuW(m, MF_POPUP, (UINT_PTR)l, S(S_M_LANG));
+    HMENU hp = CreatePopupMenu();
+    AppendMenuW(hp, MF_STRING, IDM_HELPUSE, S(S_MI_HELPUSE));
+    AppendMenuW(m, MF_POPUP, (UINT_PTR)hp, S(S_M_HELP));
+    HMENU ab = CreatePopupMenu();
+    AppendMenuW(ab, MF_STRING, IDM_ABOUTBOX, S(S_MI_ABOUTBOX));
+    AppendMenuW(ab, MF_STRING, IDM_LICENSE, S(S_MI_LICENSE));
+    AppendMenuW(m, MF_POPUP, (UINT_PTR)ab, S(S_M_ABOUT));
+    SetMenu(g_hMain, m);
+    CheckMenuItem(GetSubMenu(m, 1), IDM_LANG_EN + g_lang, MF_BYCOMMAND | MF_CHECKED);
+}
+
+static void apply_lang(void) {
+    build_menu();
+    SetWindowTextW(g_hMain, S(S_TITLE));
+    set_text(g_hLblMain, S(S_MAIN));
+    set_text(g_hLblOut, S(S_OUT));
+    set_text(g_hBrowseMain, S(S_BROWSE));
+    set_text(g_hBrowseOut, S(S_BROWSE));
+    set_text(g_hHint, S(S_HINT));
+    set_text(g_hAdd, S(S_ADD));
+    set_text(g_hEdit, S(S_EDIT));
+    set_text(g_hRem, S(S_REMOVE));
+    set_text(g_hOpts, S(S_OPTS));
+    set_text(g_hPack, S(S_PACK));
+    set_text(g_hStatus, S(S_READY));
+    TCITEMW ti;
+    memset(&ti, 0, sizeof ti);
+    ti.mask = TCIF_TEXT;
+    ti.pszText = (wchar_t *)S(S_TAB_FILES);
+    TabCtrl_SetItem(g_hTab, 0, &ti);
+    ti.pszText = (wchar_t *)S(S_TAB_LOG);
+    TabCtrl_SetItem(g_hTab, 1, &ti);
+    if (g_hRoot) {
+        TVITEMW t;
+        memset(&t, 0, sizeof t);
+        t.mask = TVIF_TEXT;
+        t.hItem = g_hRoot;
+        wchar_t buf[64];
+        wcscpy(buf, S(S_ROOT));
+        t.pszText = buf;
+        TreeView_SetItem(g_hTree, &t);
+    }
+}
+
+static void show_page(int files) {
+    HWND p1[] = { g_hTree, g_hHint, g_hAdd, g_hEdit, g_hRem, g_hOpts };
+    for (int i = 0; i < 6; i++)
+        ShowWindow(p1[i], files ? SW_SHOW : SW_HIDE);
+    ShowWindow(g_hLog, files ? SW_HIDE : SW_SHOW);
+}
+
+static void auto_output_for(const wchar_t *main_exe_w) {
+    wchar_t out[MAX_PATH];
+    wcscpy(out, main_exe_w);
+    wchar_t *dot = wcsrchr(out, L'.');
+    if (dot) *dot = 0;
+    wcscat(out, L"_boxed.exe");
+    set_text(g_hOutEdit, out);
+}
+
+static void browse_main_exe(void) {
+    wchar_t file[MAX_PATH] = L"";
+    OPENFILENAMEW ofn;
+    memset(&ofn, 0, sizeof ofn);
+    ofn.lStructSize = sizeof ofn;
+    ofn.hwndOwner = g_hMain;
+    ofn.lpstrFilter = L"Executable (*.exe)\0*.exe\0All files (*.*)\0*.*\0";
+    ofn.lpstrFile = file;
+    ofn.nMaxFile = MAX_PATH;
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
+    if (GetOpenFileNameW(&ofn)) {
+        set_text(g_hMainEdit, file);
+        auto_output_for(file);
+    }
+}
+
+static void browse_output(void) {
+    wchar_t file[MAX_PATH] = L"";
+    wchar_t mainw[MAX_PATH];
+    get_text(g_hMainEdit, mainw, MAX_PATH);
+    if (mainw[0]) {
+        wcscpy(file, mainw);
+        wchar_t *dot = wcsrchr(file, L'.');
+        if (dot) *dot = 0;
+        wcscat(file, L"_boxed.exe");
+    }
+    OPENFILENAMEW ofn;
+    memset(&ofn, 0, sizeof ofn);
+    ofn.lStructSize = sizeof ofn;
+    ofn.hwndOwner = g_hMain;
+    ofn.lpstrFilter = L"Executable (*.exe)\0*.exe\0";
+    ofn.lpstrFile = file;
+    ofn.nMaxFile = MAX_PATH;
+    ofn.lpstrDefExt = L"exe";
+    ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST;
+    if (GetSaveFileNameW(&ofn))
+        set_text(g_hOutEdit, file);
+}
+
+/* ---- window procedure ---- */
+
+static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+    case WM_CREATE: {
+        INITCOMMONCONTROLSEX icc;
+        icc.dwSize = sizeof icc;
+        icc.dwICC = ICC_TAB_CLASSES | ICC_TREEVIEW_CLASSES;
+        InitCommonControlsEx(&icc);
+
+        /* Row 1: main exe */
+        g_hLblMain = CreateWindowW(L"STATIC", L"", WS_CHILD | WS_VISIBLE,
+                      12, 16, 70, 20, h, NULL, g_hinst, NULL);
+        g_hMainEdit = CreateWindowW(L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL,
+                      86, 12, 490, 24, h, (HMENU)IDC_MAIN_EDIT, g_hinst, NULL);
+        g_hBrowseMain = CreateWindowW(L"BUTTON", L"", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+                      584, 12, 92, 24, h, (HMENU)IDC_MAIN_BROWSE, g_hinst, NULL);
+        /* Row 2: output */
+        g_hLblOut = CreateWindowW(L"STATIC", L"", WS_CHILD | WS_VISIBLE,
+                      12, 48, 70, 20, h, NULL, g_hinst, NULL);
+        g_hOutEdit = CreateWindowW(L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL,
+                      86, 44, 490, 24, h, (HMENU)IDC_OUT_EDIT, g_hinst, NULL);
+        g_hBrowseOut = CreateWindowW(L"BUTTON", L"", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+                      584, 44, 92, 24, h, (HMENU)IDC_OUT_BROWSE, g_hinst, NULL);
+        /* Tabs */
+        g_hTab = CreateWindowW(WC_TABCONTROLW, L"",
+                      WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | TCS_TABS,
+                      12, 78, 664, 412, h, (HMENU)IDC_TAB, g_hinst, NULL);
+        {
+            TCITEMW ti;
+            memset(&ti, 0, sizeof ti);
+            ti.mask = TCIF_TEXT;
+            ti.pszText = (wchar_t *)L"Files";
+            TabCtrl_InsertItem(g_hTab, 0, &ti);
+            ti.pszText = (wchar_t *)L"Log";
+            TabCtrl_InsertItem(g_hTab, 1, &ti);
+        }
+        /* Page 1: file list */
+        g_hTree = CreateWindowW(WC_TREEVIEWW, L"",
+                      WS_CHILD | WS_VISIBLE | WS_TABSTOP |
+                      TVS_HASBUTTONS | TVS_HASLINES | TVS_LINESATROOT,
+                      20, 110, 648, 286, h, (HMENU)IDC_TREE, g_hinst, NULL);
+        {
+            TVINSERTSTRUCT ti;
+            memset(&ti, 0, sizeof ti);
+            ti.hParent = TVI_ROOT;
+            ti.hInsertAfter = TVI_FIRST;
+            ti.item.mask = TVIF_TEXT;
+            ti.item.pszText = (wchar_t *)L"7zBox Files";
+            g_hRoot = TreeView_InsertItem(g_hTree, &ti);
+        }
+        DragAcceptFiles(g_hTree, TRUE);
+        g_hHint = CreateWindowW(L"STATIC", L"", WS_CHILD | WS_VISIBLE,
+                      20, 400, 648, 18, h, (HMENU)IDC_HINT, g_hinst, NULL);
+        g_hAdd = CreateWindowW(L"BUTTON", L"", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+                      20, 424, 92, 26, h, (HMENU)IDC_ADD, g_hinst, NULL);
+        g_hEdit = CreateWindowW(L"BUTTON", L"", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+                      118, 424, 72, 26, h, (HMENU)IDC_EDIT, g_hinst, NULL);
+        g_hRem = CreateWindowW(L"BUTTON", L"", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+                      196, 424, 72, 26, h, (HMENU)IDC_REMOVE, g_hinst, NULL);
+        g_hOpts = CreateWindowW(L"BUTTON", L"", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+                      274, 424, 92, 26, h, (HMENU)IDC_OPTS, g_hinst, NULL);
+        /* Page 2: log */
+        g_hLog = CreateWindowW(L"EDIT", L"",
+                      WS_CHILD | WS_BORDER | ES_MULTILINE |
+                      ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL,
+                      20, 110, 648, 340, h, (HMENU)IDC_LOG, g_hinst, NULL);
+        /* Bottom */
+        g_hStatus = CreateWindowW(L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_LEFT,
+                      12, 498, 420, 18, h, (HMENU)IDC_STATUS, g_hinst, NULL);
+        g_hPack = CreateWindowW(L"BUTTON", L"", WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON,
+                      560, 492, 116, 30, h, (HMENU)IDC_PACK, g_hinst, NULL);
+        /* Apply font */
+        {
+            HWND c = GetWindow(h, GW_CHILD);
+            while (c) {
+                SendMessageW(c, WM_SETFONT, (WPARAM)g_font, TRUE);
+                c = GetWindow(c, GW_HWNDNEXT);
+            }
+        }
+        apply_lang();
+        show_page(1);
+        return 0;
+    }
+    case WM_COMMAND: {
+        int id = LOWORD(wp);
+        switch (id) {
+        case IDC_MAIN_BROWSE: browse_main_exe(); return 0;
+        case IDC_OUT_BROWSE:  browse_output();   return 0;
+        case IDC_ADD:         btn_add();         return 0;
+        case IDC_EDIT:        btn_edit();        return 0;
+        case IDC_REMOVE:      btn_remove();      return 0;
+        case IDC_OPTS:        open_options();    return 0;
+        case IDC_PACK:        do_pack();         return 0;
+        case IDM_SELMAIN:     browse_main_exe(); return 0;
+        case IDM_SAVEAS:      browse_output();   return 0;
+        case IDM_EXIT:        DestroyWindow(h);  return 0;
+        case IDM_LANG_EN: case IDM_LANG_TW: case IDM_LANG_CN:
+            g_lang = id - IDM_LANG_EN;
+            apply_lang();
+            return 0;
+        case IDM_ADDFILE:   add_files_dialog(); return 0;
+        case IDM_ADDFOLDER: add_folder_dialog(); return 0;
+        case IDM_HELPUSE:   show_help();        return 0;
+        case IDM_ABOUTBOX:  show_aboutbox();    return 0;
+        case IDM_LICENSE:   show_license();     return 0;
+        }
+        return 0;
+    }
+    case WM_NOTIFY: {
+        LPNMHDR nm = (LPNMHDR)lp;
+        if (nm->hwndFrom == g_hTab && nm->code == TCN_SELCHANGE) {
+            int sel = TabCtrl_GetCurSel(g_hTab);
+            show_page(sel == 0);
+            return 0;
+        }
+        break;
+    }
+    case WM_DROPFILES: {
+        HDROP hd = (HDROP)wp;
+        UINT n = DragQueryFileW(hd, 0xFFFFFFFF, NULL, 0);
+        for (UINT i = 0; i < n; i++) {
+            UINT len = DragQueryFileW(hd, i, NULL, 0);
+            wchar_t *p = (wchar_t *)malloc(((size_t)len + 1) * sizeof(wchar_t));
+            if (!p) continue;
+            DragQueryFileW(hd, i, p, len + 1);
+            const wchar_t *b = wcsrchr(p, L'\\');
+            b = b ? b + 1 : p;
+            tree_add_entry(b, p);
+            free(p);
+        }
+        DragFinish(hd);
+        return 0;
+    }
+    case WM_RUN_DONE: {
+        int rc = (int)(intptr_t)wp;
+        g_busy = 0;
+        EnableWindow(g_hPack, TRUE);
+        /* Read the captured output file and append it to the log. */
+        wchar_t logp[MAX_PATH];
+        a2w(logp, MAX_PATH, g_logpath);
+        FILE *fp = _wfopen(logp, L"rb");
+        if (fp) {
+            char abuf[1024 * 16];
+            wchar_t buf[1024 * 16];
+            size_t got = fread(abuf, 1, sizeof abuf - 1, fp);
+            abuf[got] = 0;
+            fclose(fp);
+            if (got) {
+                /* The packer writes ANSI (ACP) bytes; convert for display. */
+                MultiByteToWideChar(CP_ACP, 0, abuf, (int)got, buf,
+                                    (int)(sizeof buf / sizeof buf[0]) - 1);
+                wchar_t hdr[128];
+                swprintf(hdr, 128, L"\r\n--- %s (exit %d) ---\r\n",
+                         rc == 0 ? L"OK" : L"FAILED", rc);
+                log_append(hdr);
+                log_append(buf);
+            }
+        }
+        /* Keep the log file for debugging (named ..._keep.txt). */
+        {
+            wchar_t keep[MAX_PATH];
+            swprintf(keep, MAX_PATH, L"%s_keep", logp);
+            MoveFileW(logp, keep);
+        }
+        set_status(rc == 0 ? S(S_DONE) : S(S_FAILED));
+        return 0;
+    }
+    case WM_DESTROY:
+        tree_clear_all();
+        PostQuitMessage(0);
+        return 0;
+    }
+    return DefWindowProcW(h, msg, wp, lp);
+}
+
 /* ---- entry point ---- */
 
 int WINAPI WinMain(HINSTANCE hinst, HINSTANCE prev, LPSTR cmd, int show) {
     (void)prev;
+    (void)cmd;
     g_hinst = hinst;
 
     /* CLI pass-through: if arguments were given, behave like the 7zbox CLI
@@ -663,20 +1241,27 @@ int WINAPI WinMain(HINSTANCE hinst, HINSTANCE prev, LPSTR cmd, int show) {
                              DEFAULT_PITCH, L"Segoe UI");
     }
 
+    HICON hIcon = LoadIconW(hinst, MAKEINTRESOURCEW(100));
+
     WNDCLASSW wc;
     memset(&wc, 0, sizeof wc);
     wc.lpfnWndProc = WndProc;
     wc.hInstance = hinst;
     wc.hCursor = LoadCursor(NULL, IDC_ARROW);
     wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
+    wc.hIcon = hIcon;
     wc.lpszClassName = L"7zBoxGuiWindow";
     if (!RegisterClassW(&wc)) return 1;
 
-    g_hMain = CreateWindowExW(0, wc.lpszClassName, L"7zBox - pack a folder into one EXE",
+    g_hMain = CreateWindowExW(0, wc.lpszClassName, L"7zBox",
                               WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
-                              CW_USEDEFAULT, CW_USEDEFAULT, 660, 570,
+                              CW_USEDEFAULT, CW_USEDEFAULT, 700, 570,
                               NULL, NULL, hinst, NULL);
     if (!g_hMain) return 1;
+    if (hIcon) {
+        SendMessageW(g_hMain, WM_SETICON, ICON_BIG, (LPARAM)hIcon);
+        SendMessageW(g_hMain, WM_SETICON, ICON_SMALL, (LPARAM)hIcon);
+    }
     ShowWindow(g_hMain, show);
     UpdateWindow(g_hMain);
 
