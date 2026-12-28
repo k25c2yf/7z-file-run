@@ -30,6 +30,10 @@ typedef HANDLE (NTAPI *PFN_CreateFileW)(LPCWSTR, DWORD, DWORD, LPVOID, DWORD, DW
 typedef BOOL   (NTAPI *PFN_ReadFile)(HANDLE, LPVOID, DWORD, DWORD*, LPVOID);
 typedef BOOL   (NTAPI *PFN_WriteFile)(HANDLE, LPCVOID, DWORD, DWORD*, LPVOID);
 typedef BOOL   (NTAPI *PFN_CloseHandle)(HANDLE);
+typedef HANDLE (NTAPI *PFN_CreateFileMappingW)(HANDLE, LPVOID, DWORD, DWORD, DWORD, LPCWSTR);
+typedef HANDLE (NTAPI *PFN_CreateFileMappingA)(HANDLE, LPVOID, DWORD, DWORD, DWORD, const char*);
+typedef LPVOID (NTAPI *PFN_MapViewOfFile)(HANDLE, DWORD, DWORD, DWORD, unsigned long);
+typedef BOOL   (NTAPI *PFN_UnmapViewOfFile)(LPVOID);
 typedef BOOL   (NTAPI *PFN_VirtualProtect)(LPVOID, DWORD, DWORD, DWORD*);
 typedef LPVOID (NTAPI *PFN_VirtualAlloc)(LPVOID, unsigned long, DWORD, DWORD);
 typedef BOOL   (NTAPI *PFN_VirtualFree)(LPVOID, unsigned long, DWORD);
@@ -48,6 +52,10 @@ static PFN_CreateFileW   api_CreateFileW = 0;
 static PFN_ReadFile      api_ReadFile = 0;
 static PFN_WriteFile     api_WriteFile = 0;
 static PFN_CloseHandle   api_CloseHandle = 0;
+static PFN_CreateFileMappingW api_CreateFileMappingW = 0;
+static PFN_CreateFileMappingA api_CreateFileMappingA = 0;
+static PFN_MapViewOfFile api_MapViewOfFile = 0;
+static PFN_UnmapViewOfFile api_UnmapViewOfFile = 0;
 static PFN_VirtualProtect api_VirtualProtect = 0;
 static DWORD g_exeBase = 0;   /* host EXE base, set in TLS callback */
 static PFN_SetLastError      api_SetLastError = 0;
@@ -95,6 +103,8 @@ LzSRes LzmaDecode(LZByte *dest, LzSizeT *destLen, const LZByte *src, LzSizeT *sr
 #define INVALID_FILE_ATTRIBUTES 0xFFFFFFFF
 #define ERROR_NO_MORE_FILES 18
 #define ERROR_NEGATIVE_SEEK 131
+#define FILE_MAP_WRITE 0x0002
+#define FILE_MAP_READ  0x0004
 
 typedef unsigned long size_t;
 void *memcpy(void *d, const void *s, size_t n){
@@ -472,6 +482,49 @@ static BOOL NTAPI hook_CloseHandle(HANDLE h){
     return api_CloseHandle(h);
 }
 
+/* ---- CreateFileMapping (mmap route: .mpg movies etc.) ----
+ * The engine maps media files via CreateFileMapping + MapViewOfFile. A fake
+ * archive handle is rejected by the real CreateFileMappingW, so serve it with
+ * a pagefile-backed section pre-filled from the archive data (zero disk I/O).
+ * The returned section is real, so MapViewOfFile needs no hook. Named
+ * sections and failures fall through to the real function. */
+static HANDLE NTAPI cfm_ram(HANDLE hFile, LPVOID sa, DWORD maxHi, DWORD maxLo, const void *name){
+    DWORD v = (DWORD)(unsigned long)hFile;
+    if(v < FAKE_BASE || v >= FAKE_BASE + MAX_HANDLES || name) return 0;
+    if(!api_CreateFileMappingW || !api_MapViewOfFile || !api_UnmapViewOfFile || !api_CloseHandle) return 0;
+    VHSLOT *s = &g_vh[v - FAKE_BASE];
+    if(!s || !s->active) return 0;
+    ARCENT *f = &g_files[s->fidx];
+    DWORD lo = maxLo ? maxLo : (DWORD)f->size;
+    DWORD hi = maxHi ? maxHi : (DWORD)(((unsigned long long)f->size) >> 32);
+    HANDLE sec = api_CreateFileMappingW(INVALID_HANDLE_VALUE, sa, PAGE_READWRITE, hi, lo, 0);
+    if(!sec) return 0;
+    LPVOID p = api_MapViewOfFile(sec, FILE_MAP_WRITE | FILE_MAP_READ, 0, 0, 0);
+    if(p){
+        unsigned long long sz = (unsigned long long)f->size;
+        unsigned long long fill = sz < (unsigned long long)lo ? sz : lo;
+        if(fill) memcpy(p, f->data, (size_t)fill);
+        api_UnmapViewOfFile(p);
+        return sec;
+    }
+    api_CloseHandle(sec);
+    return 0;
+}
+
+static HANDLE NTAPI hook_CreateFileMappingW(HANDLE hFile, LPVOID sa, DWORD prot, DWORD maxHi, DWORD maxLo, LPCWSTR name){
+    HANDLE sec = cfm_ram(hFile, sa, maxHi, maxLo, name);
+    if(sec) return sec;
+    if(api_CreateFileMappingW) return api_CreateFileMappingW(hFile, sa, prot, maxHi, maxLo, name);
+    set_last_error(1); return 0;
+}
+
+static HANDLE NTAPI hook_CreateFileMappingA(HANDLE hFile, LPVOID sa, DWORD prot, DWORD maxHi, DWORD maxLo, const char *name){
+    HANDLE sec = cfm_ram(hFile, sa, maxHi, maxLo, name);
+    if(sec) return sec;
+    if(api_CreateFileMappingA) return api_CreateFileMappingA(hFile, sa, prot, maxHi, maxLo, name);
+    set_last_error(1); return 0;
+}
+
 
 /* ---- WIN32_FIND_DATAW (freestanding layout, 592 bytes) ---- */
 typedef struct {
@@ -633,6 +686,10 @@ EXPORTED DWORD NTAPI zbox_tls_cb(void *hDllHandle, DWORD reason, void *reserved)
     api_FindNextFileW     = (PFN_FindNextFileW)    resolve_from_iat(exeBase, "KERNEL32.dll", "FindNextFileW");
     api_FindClose         = (PFN_FindClose)        resolve_from_iat(exeBase, "KERNEL32.dll", "FindClose");
     api_GetModuleFileNameW= (PFN_GetModuleFileNameW)resolve_from_iat(exeBase, "KERNEL32.dll", "GetModuleFileNameW");
+    api_CreateFileMappingW= (PFN_CreateFileMappingW)resolve_from_iat(exeBase, "KERNEL32.dll", "CreateFileMappingW");
+    api_CreateFileMappingA= (PFN_CreateFileMappingA)resolve_from_iat(exeBase, "KERNEL32.dll", "CreateFileMappingA");
+    api_MapViewOfFile    = (PFN_MapViewOfFile)   resolve_from_iat(exeBase, "KERNEL32.dll", "MapViewOfFile");
+    api_UnmapViewOfFile  = (PFN_UnmapViewOfFile) resolve_from_iat(exeBase, "KERNEL32.dll", "UnmapViewOfFile");
     compute_exeDir();   /* archive root = container EXE's directory */
 #ifdef ZBOX_DEBUG
     write_prog(1);   /* entry */
@@ -658,6 +715,8 @@ EXPORTED DWORD NTAPI zbox_tls_cb(void *hDllHandle, DWORD reason, void *reserved)
     hook_slot(iat_slot(exeBase, "KERNEL32.dll", "FindFirstFileW"),     (DWORD)hook_FindFirstFileW,     (DWORD*)&api_FindFirstFileW);
     hook_slot(iat_slot(exeBase, "KERNEL32.dll", "FindNextFileW"),      (DWORD)hook_FindNextFileW,      (DWORD*)&api_FindNextFileW);
     hook_slot(iat_slot(exeBase, "KERNEL32.dll", "FindClose"),          (DWORD)hook_FindClose,          (DWORD*)&api_FindClose);
+    hook_slot(iat_slot(exeBase, "KERNEL32.dll", "CreateFileMappingW"), (DWORD)hook_CreateFileMappingW, (DWORD*)&api_CreateFileMappingW);
+    hook_slot(iat_slot(exeBase, "KERNEL32.dll", "CreateFileMappingA"), (DWORD)hook_CreateFileMappingA, (DWORD*)&api_CreateFileMappingA);
 #ifdef ZBOX_DEBUG
     write_prog(5);   /* all hooks installed */
     write_diag();

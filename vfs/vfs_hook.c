@@ -281,6 +281,65 @@ static BOOL WINAPI Hook_CloseHandle(HANDLE h) {
     return TRUE;
 }
 
+/* ---------------- CreateFileMappingW / A (ONRAM mmap) ----------------
+ * The engine reads media (.mpg movies and similar) through
+ * CreateFileMapping + MapViewOfFile. In ONRAM the file handle is a fake
+ * RAM handle which the real CreateFileMappingW rejects, so the mapping
+ * fails and the media never plays. Serve it with a pagefile-backed
+ * section pre-filled with the RAM data: zero disk I/O (matches the ONRAM
+ * no-residue model), and the returned section is a real handle, so the
+ * app's MapViewOfFile / UnmapViewOfFile / CloseHandle work natively --
+ * none of them need a hook. Named sections and any failure fall through
+ * to the real function. */
+typedef HANDLE (WINAPI *PFN_CreateFileMappingW)(HANDLE, LPSECURITY_ATTRIBUTES, DWORD, DWORD, DWORD, LPCWSTR);
+static PFN_CreateFileMappingW Real_CreateFileMappingW = NULL;
+typedef HANDLE (WINAPI *PFN_CreateFileMappingA)(HANDLE, LPSECURITY_ATTRIBUTES, DWORD, DWORD, DWORD, LPCSTR);
+static PFN_CreateFileMappingA Real_CreateFileMappingA = NULL;
+typedef LPVOID (WINAPI *PFN_MapViewOfFile)(HANDLE, DWORD, DWORD, DWORD, SIZE_T);
+static PFN_MapViewOfFile Real_MapViewOfFile = NULL;
+typedef BOOL (WINAPI *PFN_UnmapViewOfFile)(LPCVOID);
+static PFN_UnmapViewOfFile Real_UnmapViewOfFile = NULL;
+
+/* Core: build a pagefile-backed section filled with the RAM file's data.
+ * Returns NULL when not applicable or on failure (caller falls through). */
+static HANDLE ram_mapping(RAMFILE *rf, LPSECURITY_ATTRIBUTES sa, DWORD maxHi, DWORD maxLo) {
+    if (!rf || !Real_CreateFileMappingW || !Real_MapViewOfFile || !Real_UnmapViewOfFile) return NULL;
+    unsigned long long sz = rf->size;
+    DWORD lo = maxLo ? maxLo : (DWORD)sz;
+    DWORD hi = maxHi ? maxHi : (DWORD)(sz >> 32);
+    HANDLE sec = Real_CreateFileMappingW(INVALID_HANDLE_VALUE, sa, PAGE_READWRITE, hi, lo, NULL);
+    if (!sec) return NULL;
+    LPVOID v = Real_MapViewOfFile(sec, FILE_MAP_WRITE | FILE_MAP_READ, 0, 0, 0);
+    if (v) {
+        unsigned long long fill = sz < (unsigned long long)lo ? sz : lo;
+        if (fill) memcpy(v, rf->data, (size_t)fill);
+        Real_UnmapViewOfFile(v);
+        return sec;
+    }
+    Real_CloseHandle(sec);
+    return NULL;
+}
+
+static HANDLE WINAPI Hook_CreateFileMappingW(HANDLE hFile, LPSECURITY_ATTRIBUTES sa, DWORD prot,
+                                             DWORD maxHi, DWORD maxLo, LPCWSTR name) {
+    RAMH *r = ram_h(hFile);
+    if (r && !name) {
+        HANDLE sec = ram_mapping(r->f, sa, maxHi, maxLo);
+        if (sec) return sec;
+    }
+    return Real_CreateFileMappingW(hFile, sa, prot, maxHi, maxLo, name);
+}
+
+static HANDLE WINAPI Hook_CreateFileMappingA(HANDLE hFile, LPSECURITY_ATTRIBUTES sa, DWORD prot,
+                                             DWORD maxHi, DWORD maxLo, LPCSTR name) {
+    RAMH *r = ram_h(hFile);
+    if (r && !name) {
+        HANDLE sec = ram_mapping(r->f, sa, maxHi, maxLo);
+        if (sec) return sec;
+    }
+    return Real_CreateFileMappingA(hFile, sa, prot, maxHi, maxLo, name);
+}
+
 /* ---------------- CreateFileW ---------------- */
 typedef HANDLE (WINAPI *PFN_CreateFileW)(LPCWSTR, DWORD, DWORD, LPSECURITY_ATTRIBUTES, DWORD, DWORD, HANDLE);
 static PFN_CreateFileW Real_CreateFileW = NULL;
@@ -796,6 +855,19 @@ static void install(void) {
         hook_one(m, "FindFirstFileW", (LPVOID)Hook_FindFirstFileW, cap ? NULL : (LPVOID *)&Real_FindFirstFileW);
         hook_one(m, "FindNextFileW", (LPVOID)Hook_FindNextFileW, cap ? NULL : (LPVOID *)&Real_FindNextFileW);
         hook_one(m, "FindClose", (LPVOID)Hook_FindClose, cap ? NULL : (LPVOID *)&Real_FindClose);
+        hook_one(m, "CreateFileMappingW", (LPVOID)Hook_CreateFileMappingW, cap ? NULL : (LPVOID *)&Real_CreateFileMappingW);
+        hook_one(m, "CreateFileMappingA", (LPVOID)Hook_CreateFileMappingA, cap ? NULL : (LPVOID *)&Real_CreateFileMappingA);
+    }
+    /* MapViewOfFile / UnmapViewOfFile are NOT hooked (the section returned
+     * above is real, so the app's mappings work natively); their addresses
+     * are only needed to pre-fill the pagefile-backed section. */
+    {
+        HMODULE hk = GetModuleHandleW(L"kernelbase.dll");
+        if (!hk) hk = GetModuleHandleW(L"kernel32.dll");
+        if (hk) {
+            Real_MapViewOfFile = (PFN_MapViewOfFile)(void *)GetProcAddress(hk, "MapViewOfFile");
+            Real_UnmapViewOfFile = (PFN_UnmapViewOfFile)(void *)GetProcAddress(hk, "UnmapViewOfFile");
+        }
     }
     /* ntdll native file APIs: the PE loader opens DLLs through these, so a
      * bare-name LoadLibrary of a packed DLL only works when they are hooked
