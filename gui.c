@@ -195,7 +195,7 @@ static HWND g_hHint = NULL, g_hAdd = NULL, g_hEdit = NULL, g_hRem = NULL, g_hOpt
 static HWND g_hLog = NULL, g_hStatus = NULL, g_hPack = NULL;
 
 /* file-options dialog state */
-static int g_opt_level = 7;    /* 0..9 */
+static int g_opt_level = 9;    /* 0..9 */
 static int g_opt_extract = 0;  /* 0=once 1=always 2=hash */
 static int g_opt_onram = 0, g_opt_del = 0, g_opt_noaslr = 0;
 
@@ -679,7 +679,7 @@ static LRESULT CALLBACK OptProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_COMMAND:
         if (LOWORD(wp) == IDOK) {
             g_opt_level = (int)SendMessageW(g_opt_hLevel, CB_GETCURSEL, 0, 0);
-            if (g_opt_level < 0) g_opt_level = 7;
+            if (g_opt_level < 0) g_opt_level = 9;
             g_opt_extract = (int)SendMessageW(g_opt_hExtract, CB_GETCURSEL, 0, 0);
             if (g_opt_extract < 0) g_opt_extract = 0;
             g_opt_onram = IsDlgButtonChecked(h, IDC_O_ONRAM) == BST_CHECKED;

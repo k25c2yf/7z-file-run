@@ -652,7 +652,7 @@ static int cmd_pack(int argc, char **argv) {
     const char *main_exe = NULL, *folder = NULL, *out = NULL, *loader = NULL;
     const char *manifest = NULL;
     uint32_t flags = 0;
-    int level = 7;
+    int level = 9;
     int no_aslr = 0;
     for (int i = 0; i < argc; i++) {
         if (!strcmp(argv[i], "-o") && i + 1 < argc) out = argv[++i];
