@@ -47,6 +47,7 @@ typedef HANDLE (NTAPI *PFN_FindFirstFileW)(LPCWSTR, void*);
 typedef BOOL   (NTAPI *PFN_FindNextFileW)(HANDLE, void*);
 typedef BOOL   (NTAPI *PFN_FindClose)(HANDLE);
 typedef DWORD  (NTAPI *PFN_GetModuleFileNameW)(HANDLE, LPWSTR, DWORD);
+typedef DWORD  (NTAPI *PFN_GetFileType)(HANDLE);
 
 static PFN_CreateFileW   api_CreateFileW = 0;
 static PFN_ReadFile      api_ReadFile = 0;
@@ -67,6 +68,7 @@ static PFN_FindFirstFileW    api_FindFirstFileW = 0;
 static PFN_FindNextFileW     api_FindNextFileW = 0;
 static PFN_FindClose         api_FindClose = 0;
 static PFN_GetModuleFileNameW api_GetModuleFileNameW = 0;
+static PFN_GetFileType       api_GetFileType = 0;
 
 /* ---- LZMA SDK minimal declarations (ABI-compatible with LzmaDec.h, 32-bit) ----
  * LzmaDec.c is compiled separately (host mode) and linked in; it only needs
@@ -105,6 +107,7 @@ LzSRes LzmaDecode(LZByte *dest, LzSizeT *destLen, const LZByte *src, LzSizeT *sr
 #define ERROR_NEGATIVE_SEEK 131
 #define FILE_MAP_WRITE 0x0002
 #define FILE_MAP_READ  0x0004
+#define FILE_TYPE_DISK 0x0001
 
 typedef unsigned long size_t;
 void *memcpy(void *d, const void *s, size_t n){
@@ -437,6 +440,19 @@ static void log_cfw(int result, LPCWSTR path){
 }
 #endif
 
+/* True when the path ends in ".mpg" (case-insensitive). Media Foundation
+ * opens movies by their real path, so these are materialised to disk. */
+static int path_is_mpg(LPCWSTR name){
+    if(!name) return 0;
+    DWORD n = 0; while(name[n]) n++;
+    if(n < 4 || name[n-4] != L'.') return 0;
+    wchar_t a=name[n-3], b=name[n-2], c=name[n-1];
+    if(a>='A'&&a<='Z') a=(wchar_t)(a+32);
+    if(b>='A'&&b<='Z') b=(wchar_t)(b+32);
+    if(c>='A'&&c<='Z') c=(wchar_t)(c+32);
+    return a=='m' && b=='p' && c=='g';
+}
+
 static HANDLE NTAPI hook_CreateFileW(LPCWSTR name, DWORD access, DWORD share, LPVOID sa,
                                      DWORD disp, DWORD flags, HANDLE tmpl){
     /* Only redirect read-only opens to the archive; write opens go to disk
@@ -480,6 +496,18 @@ static BOOL NTAPI hook_CloseHandle(HANDLE h){
         return 1;
     }
     return api_CloseHandle(h);
+}
+
+/* The movie player rejects a handle unless GetFileType says FILE_TYPE_DISK.
+ * A fake archive handle is not a kernel object, so answer it ourselves. */
+static DWORD NTAPI hook_GetFileType(HANDLE h){
+    DWORD v = (DWORD)(unsigned long)h;
+    if(v >= FAKE_BASE && v < FAKE_BASE + MAX_HANDLES){
+        VHSLOT *s = &g_vh[v - FAKE_BASE];
+        if(s->active) return FILE_TYPE_DISK;
+    }
+    if(api_GetFileType) return api_GetFileType(h);
+    return 0;
 }
 
 /* ---- CreateFileMapping (mmap route: .mpg movies etc.) ----
@@ -588,16 +616,53 @@ static BOOL NTAPI hook_SetFilePointerEx(HANDLE h, unsigned long long dist, unsig
     return 0;
 }
 
+/* Media Foundation opens the movie by its real path, bypassing the EXE's
+ * CreateFileW hook. Materialise the archived .mpg at the probed path so the
+ * player reads the Chinese copy instead of the Japanese one inside the .arc.
+ * One-shot: a file already on disk is left alone. */
+static void materialize_mpg(LPCWSTR name){
+    if(!path_is_mpg(name) || !api_CreateFileW || !api_WriteFile || !api_CloseHandle) return;
+    int idx = find_file(name);
+    if(idx < 0) return;
+    HANDLE h = api_CreateFileW(name, GENERIC_WRITE, 0, 0, 1 /*CREATE_NEW*/, FILE_ATTRIBUTE_NORMAL, 0);
+    if(h == INVALID_HANDLE_VALUE || h == 0) return;   /* already on disk, or not writable */
+    ARCENT *f = &g_files[idx];
+    const unsigned char *p = f->data;
+    DWORD left = f->size;
+    int ok = 1;
+    while(left){
+        DWORD chunk = left > (1u<<20) ? (1u<<20) : left;
+        DWORD wr = 0;
+        if(!api_WriteFile(h, p, chunk, &wr, 0) || wr != chunk){ ok = 0; break; }
+        p += chunk; left -= chunk;
+    }
+    api_CloseHandle(h);
+    if(!ok && api_CloseHandle){
+        HANDLE d = api_CreateFileW(name, 0x10000 /*DELETE*/, 0, 0, 3 /*OPEN_EXISTING*/,
+                                   0x04000080 /*DELETE_ON_CLOSE|NORMAL*/, 0);
+        if(d != INVALID_HANDLE_VALUE && d != 0) api_CloseHandle(d);
+    }
+}
+
 static DWORD NTAPI hook_GetFileAttributesW(LPCWSTR name){
+    materialize_mpg(name);
     DWORD a = api_GetFileAttributesW ? api_GetFileAttributesW(name) : INVALID_FILE_ATTRIBUTES;
-    if(a != INVALID_FILE_ATTRIBUTES) return a;
-    if(find_file(name) >= 0) return FILE_ATTRIBUTE_NORMAL;
+    /* A loose file on disk wins. Otherwise an archived file must look present,
+     * or the engine skips it and reads the Japanese copy inside the .arc. */
+    if(a == INVALID_FILE_ATTRIBUTES && find_file(name) >= 0) a = FILE_ATTRIBUTE_NORMAL;
     return a;
 }
 
 static int has_wildcard(const wchar_t *s){
     for(; *s; s++) if(*s==L'*' || *s==L'?') return 1;
     return 0;
+}
+
+typedef HANDLE (NTAPI *PFN_FindFirstFileExW)(LPCWSTR, int, void*, int, void*, DWORD);
+static PFN_FindFirstFileExW api_FindFirstFileExW = 0;
+static HANDLE NTAPI hook_FindFirstFileExW(LPCWSTR pat, int lvl, void *fd, int op, void *filt, DWORD fl){
+    if(api_FindFirstFileExW) return api_FindFirstFileExW(pat, lvl, fd, op, filt, fl);
+    set_last_error(2); return INVALID_HANDLE_VALUE;
 }
 
 static HANDLE NTAPI hook_FindFirstFileW(LPCWSTR pat, FIND_DATA *fd){
@@ -688,6 +753,7 @@ EXPORTED DWORD NTAPI zbox_tls_cb(void *hDllHandle, DWORD reason, void *reserved)
     api_GetModuleFileNameW= (PFN_GetModuleFileNameW)resolve_from_iat(exeBase, "KERNEL32.dll", "GetModuleFileNameW");
     api_CreateFileMappingW= (PFN_CreateFileMappingW)resolve_from_iat(exeBase, "KERNEL32.dll", "CreateFileMappingW");
     api_CreateFileMappingA= (PFN_CreateFileMappingA)resolve_from_iat(exeBase, "KERNEL32.dll", "CreateFileMappingA");
+    api_GetFileType      = (PFN_GetFileType)      resolve_from_iat(exeBase, "KERNEL32.dll", "GetFileType");
     api_MapViewOfFile    = (PFN_MapViewOfFile)   resolve_from_iat(exeBase, "KERNEL32.dll", "MapViewOfFile");
     api_UnmapViewOfFile  = (PFN_UnmapViewOfFile) resolve_from_iat(exeBase, "KERNEL32.dll", "UnmapViewOfFile");
     compute_exeDir();   /* archive root = container EXE's directory */
@@ -713,10 +779,12 @@ EXPORTED DWORD NTAPI zbox_tls_cb(void *hDllHandle, DWORD reason, void *reserved)
     hook_slot(iat_slot(exeBase, "KERNEL32.dll", "SetFilePointerEx"),   (DWORD)hook_SetFilePointerEx,   (DWORD*)&api_SetFilePointerEx);
     hook_slot(iat_slot(exeBase, "KERNEL32.dll", "GetFileAttributesW"), (DWORD)hook_GetFileAttributesW, (DWORD*)&api_GetFileAttributesW);
     hook_slot(iat_slot(exeBase, "KERNEL32.dll", "FindFirstFileW"),     (DWORD)hook_FindFirstFileW,     (DWORD*)&api_FindFirstFileW);
+    hook_slot(iat_slot(exeBase, "KERNEL32.dll", "FindFirstFileExW"),   (DWORD)hook_FindFirstFileExW,   (DWORD*)&api_FindFirstFileExW);
     hook_slot(iat_slot(exeBase, "KERNEL32.dll", "FindNextFileW"),      (DWORD)hook_FindNextFileW,      (DWORD*)&api_FindNextFileW);
     hook_slot(iat_slot(exeBase, "KERNEL32.dll", "FindClose"),          (DWORD)hook_FindClose,          (DWORD*)&api_FindClose);
     hook_slot(iat_slot(exeBase, "KERNEL32.dll", "CreateFileMappingW"), (DWORD)hook_CreateFileMappingW, (DWORD*)&api_CreateFileMappingW);
     hook_slot(iat_slot(exeBase, "KERNEL32.dll", "CreateFileMappingA"), (DWORD)hook_CreateFileMappingA, (DWORD*)&api_CreateFileMappingA);
+    hook_slot(iat_slot(exeBase, "KERNEL32.dll", "GetFileType"),         (DWORD)hook_GetFileType,         (DWORD*)&api_GetFileType);
 #ifdef ZBOX_DEBUG
     write_prog(5);   /* all hooks installed */
     write_diag();
