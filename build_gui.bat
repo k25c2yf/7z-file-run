@@ -73,7 +73,7 @@ if errorlevel 1 (
 )
 
 echo Building %OUT% with %CC%...
-%CC% -O2 -s -mwindows -o "%~dp0%OUT%" "%~dp0gui.c" "%~dp0gui_res.o" -lcomdlg32 -lshell32 -lgdi32 -luser32 -lole32 -lcomctl32 -luxtheme
+%CC% -O2 -s -mwindows -o "%~dp0%OUT%" "%~dp0gui.c" "%~dp0onramadv\lzma\LzmaDec.c" "%~dp0gui_res.o" -lcomdlg32 -lshell32 -lgdi32 -luser32 -lole32 -lcomctl32 -luxtheme
 if errorlevel 1 (
     echo ERROR: build failed
     exit /b 1

@@ -34,6 +34,8 @@
 #include <wchar.h>
 #include <io.h>
 #include <fcntl.h>
+#include <direct.h>
+#include "onramadv/lzma/LzmaDec.h"
 
 /* Pull in the packer. Rename its main() so we keep our own WinMain. */
 #define main packer_main
@@ -68,16 +70,18 @@
 #define IDM_HELPUSE   330
 #define IDM_ABOUTBOX  340
 #define IDM_LICENSE   341
+#define IDM_UNPACKADV 342
 
 #define WM_RUN_DONE (WM_APP + 1)
 
 /* ---- language ---- */
 enum {
     S_TITLE, S_MAIN, S_OUT, S_BROWSE, S_TAB_FILES, S_TAB_LOG, S_ROOT, S_HINT,
-    S_ADD, S_EDIT, S_REMOVE, S_OPTS, S_PACK, S_READY, S_PACKING, S_DONE, S_FAILED,
+    S_ADD, S_EDIT, S_REMOVE, S_OPTS, S_PACK, S_READY, S_PACKING, S_UNPACKING, S_DONE, S_FAILED,
     S_M_FILE, S_M_LANG, S_M_HELP, S_M_ABOUT,
     S_MI_SELMAIN, S_MI_SAVEAS, S_MI_EXIT,
     S_MI_ADDFILE, S_MI_ADDFOLDER, S_MI_HELPUSE, S_MI_ABOUTBOX, S_MI_LICENSE,
+    S_MI_UNPACKADV,
     S_WARN_FILL, S_WARN_NOFILES, S_WARN_LOADER,
     S_OPTS_TITLE, S_OPT_LEVEL, S_OPT_EXTRACT, S_OPT_ONCE, S_OPT_ALWAYS, S_OPT_HASH,
     S_OPT_ONRAM, S_OPT_DEL, S_OPT_NOASLR, S_BTN_OK, S_CANCEL, S_RENAME,
@@ -94,11 +98,12 @@ static const wchar_t *g_str[3][S_COUNT] = {
         L"Files", L"Log", L"7zBox Files",
         L"Drag files and folders into the list above.",
         L"Add...", L"Edit", L"Remove", L"File Options", L"Pack",
-        L"Ready.", L"Packing...", L"Done.", L"Finished with errors - see log.",
+        L"Ready.", L"Packing...", L"Unpacking...", L"Done.", L"Finished with errors - see log.",
         L"File(F)", L"Language(L)", L"Help(H)", L"About(A)",
         L"Select main EXE...", L"Save as...", L"Exit",
         L"Add file(s)...", L"Add folder...", L"Usage...", L"About 7zBox...",
         L"Bundled 7-Zip license...",
+        L"Unpack ONRAMADV...",
         L"Please fill in: main EXE and output EXE.",
         L"The file list is empty.\nUse \"Add...\" or drag files into the list.",
         L"Cannot read the main EXE, or this build has no\nembedded loader for its bitness.",
@@ -124,11 +129,12 @@ static const wchar_t *g_str[3][S_COUNT] = {
         L"文件", L"記錄", L"7zBox 檔案",
         L"請拖放文件和文件夾到上方的清單。",
         L"增加...", L"編輯", L"移除", L"文件選項", L"執行封包",
-        L"就緒。", L"封包中...", L"完成。", L"完成但有錯誤 - 請看記錄。",
+        L"就緒。", L"封包中...", L"解包中...", L"完成。", L"完成但有錯誤 - 請看記錄。",
         L"文件(F)", L"語言(L)", L"說明(H)", L"關於(A)",
         L"選擇主程序...", L"另存為...", L"退出",
         L"增加文件...", L"增加文件夾...", L"使用說明...", L"關於 7zBox...",
         L"捆綁的 7-Zip 授權...",
+        L"手動解包 ONRAMADV…",
         L"請填寫：主程序與輸出 EXE。",
         L"檔案清單是空的。\n請用「增加...」或拖放文件加入。",
         L"無法讀取主程序，或此版本沒有\n對應位數的內嵌 loader。",
@@ -153,11 +159,12 @@ static const wchar_t *g_str[3][S_COUNT] = {
         L"文件", L"记录", L"7zBox 文件",
         L"请拖放文件和文件夹到上方的列表。",
         L"增加...", L"编辑", L"移除", L"文件选项", L"执行封包",
-        L"就绪。", L"封包中...", L"完成。", L"完成但有错误 - 请看记录。",
+        L"就绪。", L"封包中...", L"解包中...", L"完成。", L"完成但有错误 - 请看记录。",
         L"文件(F)", L"语言(L)", L"帮助(H)", L"关于(A)",
         L"选择主程序...", L"另存为...", L"退出",
         L"增加文件...", L"增加文件夹...", L"使用说明...", L"关于 7zBox...",
         L"捆绑的 7-Zip 授权...",
+        L"手动解包 ONRAMADV…",
         L"请填写：主程序与输出 EXE。",
         L"文件列表是空的。\n请用「增加...」或拖放文件加入。",
         L"无法读取主程序，或此版本没有\n对应位数的内嵌 loader。",
@@ -250,7 +257,7 @@ static char *dup_a(const wchar_t *w) {
 /* ---- worker thread: run the packer as a child process with output captured ---- */
 
 typedef struct {
-    int kind;          /* 0 = pack, 1 = info */
+    int kind;          /* 0 = pack, 1 = unpack */
     int argc;
     char **argv;       /* ACP strings, owned by the thread */
     char logpath[512];
@@ -328,7 +335,7 @@ static void run_async(int kind, int argc, char **argv) {
     snprintf(g_logpath, sizeof g_logpath, "%s", job->logpath);
     g_busy = 1;
     EnableWindow(g_hPack, FALSE);
-    set_status(S(S_PACKING));
+    set_status(kind == 1 ? S(S_UNPACKING) : S(S_PACKING));
     CreateThread(NULL, 0, run_thread, job, 0, NULL);
 }
 
@@ -905,6 +912,7 @@ static void build_menu(void) {
     HMENU f = CreatePopupMenu();
     AppendMenuW(f, MF_STRING, IDM_SELMAIN, S(S_MI_SELMAIN));
     AppendMenuW(f, MF_STRING, IDM_SAVEAS, S(S_MI_SAVEAS));
+    AppendMenuW(f, MF_STRING, IDM_UNPACKADV, S(S_MI_UNPACKADV));
     AppendMenuW(f, MF_SEPARATOR, 0, NULL);
     AppendMenuW(f, MF_STRING, IDM_EXIT, S(S_MI_EXIT));
     AppendMenuW(m, MF_POPUP, (UINT_PTR)f, S(S_M_FILE));
@@ -1012,7 +1020,379 @@ static void browse_output(void) {
         set_text(g_hOutEdit, file);
 }
 
+/* ---- ONRAMADV manual unpack ----
+ *
+ * An ONRAMADV container hides its archive in a PE section named ".7zrt".
+ * The section holds the injected runtime image first, then the merged TLS
+ * callback array, then (optionally) the archive blob. The archive is NOT at
+ * the section start: the runtime locates it through a config struct "g_cfg"
+ * that the packer patches in:
+ *
+ *   g_cfg = { magic u32 = 0x315A4243, arch_va u32, arch_size u32 }
+ *
+ * arch_va is a full virtual address; arch_size is the blob length. The blob
+ * itself is one of:
+ *   "7ZBA" = uncompressed archive: magic + count u32 + table[count*16]
+ *            + UTF-16LE names + file data (all offsets archive-relative)
+ *   "7ZCL" = LZMA wrapper: magic + uncomp_size u64 + comp_len u32
+ *            + Python FORMAT_ALONE blob (13-byte header + range-coded data)
+ *            which decompresses to a 7ZBA archive.
+ * Table entries are 16 bytes: name_off u32, name_len u32, data_off u32,
+ * data_size u32 (name_len in bytes).
+ *
+ * The magic 0x315A4243 also occurs as a code immediate in the runtime, so a
+ * raw scan gives false hits; we validate each candidate by checking that
+ * arch_va lands inside .7zrt and the bytes there carry a known archive magic.
+ *
+ * Reachable two ways:
+ *   - CLI:  7zboxgui[64].exe unpack <container.exe> <outdir>
+ *   - GUI:  File menu -> "Unpack ONRAMADV..." (runs the CLI mode as a child
+ *           process so progress lands in the Log tab).
+ */
+
+static void *u_alloc(ISzAllocPtr p, size_t size) { (void)p; return malloc(size); }
+static void u_free(ISzAllocPtr p, void *addr) { (void)p; free(addr); }
+
+/* Print a wide path to stdout in the console code page (the Log tab reads
+ * the captured output as CP_ACP). */
+static void print_w(const wchar_t *w) {
+    char buf[MAX_PATH * 2];
+    WideCharToMultiByte(CP_ACP, 0, w, -1, buf, (int)sizeof buf, NULL, NULL);
+    printf("%s", buf);
+}
+
+#define ZBOX_CFG_MAGIC 0x315A4243u
+
+/* ImageBase from the optional header (PE32 and PE32+). */
+static uint64_t pe_imagebase(const unsigned char *img, uint64_t size) {
+    uint32_t lfanew = rd32(img + 0x3C);
+    if ((size_t)lfanew + 24 > size) return 0;
+    uint16_t magic = rd16(img + lfanew + 24);
+    if (magic == 0x20B) { /* PE32+: ImageBase is 8 bytes at opt+24 */
+        uint64_t ib = 0;
+        memcpy(&ib, img + lfanew + 24 + 24, 8);
+        return ib;
+    }
+    return rd32(img + lfanew + 24 + 28); /* PE32: ImageBase at opt+28 */
+}
+
+/* Locate the ".7zrt" section. Returns 1 and fills raw offset/size/vaddr. */
+static int pe_find_7zrt(const unsigned char *img, uint64_t size,
+                        uint64_t *pRawOff, uint64_t *pRawSize, uint32_t *pVaddr) {
+    if (size < 0x40) return 0;
+    uint32_t lfanew = rd32(img + 0x3C);
+    if ((size_t)lfanew + 24 > size) return 0;
+    if (memcmp(img + lfanew, "PE\0\0", 4) != 0) return 0;
+    uint16_t nsec = rd16(img + lfanew + 6);
+    uint16_t szopt = rd16(img + lfanew + 20);
+    uint64_t sec = (uint64_t)lfanew + 24 + szopt;
+    for (uint16_t i = 0; i < nsec; i++) {
+        const unsigned char *s = img + sec + (uint64_t)i * 40;
+        if (s + 40 > img + size) break;
+        if (memcmp(s, ".7zrt", 5) == 0) {
+            uint64_t rawSize = rd32(s + 16);
+            uint64_t rawOff = rd32(s + 20);
+            if (rawOff + rawSize > size) return 0;
+            *pRawOff = rawOff;
+            *pRawSize = rawSize;
+            *pVaddr = rd32(s + 12);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* Does the blob at sect[off] carry a structurally valid archive magic? */
+static int archive_magic_ok(const unsigned char *sect, uint64_t ssize, uint64_t off) {
+    if (off + 16 > ssize) return 0;
+    if (memcmp(sect + off, "7ZBA", 4) == 0) {
+        uint32_t count = rd32(sect + off + 4);
+        return count > 0 && count <= 0x100000u &&
+               off + 8 + (uint64_t)16 * count <= ssize;
+    }
+    if (memcmp(sect + off, "7ZCL", 4) == 0) {
+        uint64_t uncomp = (uint64_t)rd32(sect + off + 4) | ((uint64_t)rd32(sect + off + 8) << 32);
+        uint32_t comp_len = rd32(sect + off + 12);
+        return uncomp > 0 && uncomp <= 0x20000000u && comp_len >= 14 &&
+               off + 16 + (uint64_t)comp_len <= ssize;
+    }
+    return 0;
+}
+
+/* Find the embedded archive inside .7zrt.
+ * Primary: scan for the g_cfg magic and validate arch_va/arch_size.
+ * Fallback: scan for a structurally valid archive magic directly.
+ * Returns 1 and fills the archive's offset (within the section) and size. */
+static int find_archive(const unsigned char *sect, uint64_t ssize,
+                        uint64_t imagebase, uint32_t vaddr,
+                        uint64_t *pOff, uint64_t *pSize) {
+    uint64_t sect_va = imagebase + vaddr; /* VA where .7zrt starts */
+    /* Pass 1: g_cfg. */
+    for (uint64_t p = 0; p + 12 <= ssize; p++) {
+        if (rd32(sect + p) != ZBOX_CFG_MAGIC) continue;
+        uint32_t arch_va = rd32(sect + p + 4);
+        uint32_t arch_size = rd32(sect + p + 8);
+        if (arch_size == 0 || arch_va < sect_va) continue;
+        uint64_t off = (uint64_t)arch_va - sect_va;
+        if (off + arch_size > ssize) continue;
+        if (!archive_magic_ok(sect, ssize, off)) continue;
+        *pOff = off;
+        *pSize = arch_size;
+        return 1;
+    }
+    /* Pass 2: direct magic scan (forgiving fallback). */
+    for (uint64_t p = 0; p + 16 <= ssize; p++) {
+        if (memcmp(sect + p, "7ZBA", 4) == 0) {
+            if (archive_magic_ok(sect, ssize, p)) {
+                *pOff = p;
+                *pSize = ssize - p; /* 7ZBA: archive runs to end of section */
+                return 1;
+            }
+        } else if (memcmp(sect + p, "7ZCL", 4) == 0) {
+            if (archive_magic_ok(sect, ssize, p)) {
+                uint32_t comp_len = rd32(sect + p + 12);
+                *pOff = p;
+                *pSize = 16 + (uint64_t)comp_len;
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+/* Create all directories in a wide path (ignores "already exists"). */
+static void wmkdirs(const wchar_t *path) {
+    wchar_t buf[MAX_PATH * 4];
+    if (!GetFullPathNameW(path, MAX_PATH * 4, buf, NULL)) return;
+    wchar_t *p = buf;
+    if (buf[1] == L':') p += 2; /* skip "C:" */
+    for (; *p; p++) {
+        if (*p == L'\\' || *p == L'/') {
+            *p = 0;
+            _wmkdir(buf);
+            *p = L'\\';
+        }
+    }
+    _wmkdir(buf); /* the final component (no trailing backslash) */
+}
+
+/* Write one archive entry. Returns 1 on success, 0 on skip/failure. */
+static int unpack_write_entry(const unsigned char *a, uint64_t asize,
+                              uint32_t name_off, uint32_t name_len,
+                              uint32_t data_off, uint32_t data_size,
+                              const wchar_t *outdir) {
+    if (name_len == 0 || (name_len & 1) ||
+        (uint64_t)name_off + name_len > asize ||
+        (uint64_t)data_off + data_size > asize)
+        return 0;
+    size_t nch = name_len / 2;
+    wchar_t name[MAX_PATH * 2];
+    if (nch >= sizeof name / sizeof name[0]) return 0;
+    for (size_t i = 0; i < nch; i++)
+        name[i] = (wchar_t)(a[name_off + 2 * i] | ((uint32_t)a[name_off + 2 * i + 1] << 8));
+    name[nch] = 0;
+    for (wchar_t *q = name; *q; q++) if (*q == L'/') *q = L'\\';
+    /* Reject unsafe names (mirror unpack_onramadv.py). */
+    if (name[0] == 0 || wcschr(name, L':') || wcsstr(name, L"..") ||
+        name[0] == L'\\') {
+        printf("  skip unsafe entry: ");
+        print_w(name);
+        printf("\n");
+        return 0;
+    }
+    wchar_t full[MAX_PATH * 4];
+    _snwprintf(full, MAX_PATH * 4, L"%s\\%s", outdir, name);
+    full[MAX_PATH * 4 - 1] = 0;
+    wchar_t dirbuf[MAX_PATH * 4];
+    wcscpy(dirbuf, full);
+    wchar_t *slash = wcsrchr(dirbuf, L'\\');
+    if (slash) { *slash = 0; wmkdirs(dirbuf); }
+    FILE *fp = _wfopen(full, L"wb");
+    if (!fp) {
+        printf("  FAILED to write (err=%lu): ", GetLastError());
+        print_w(full);
+        printf("\n");
+        return 0;
+    }
+    if (data_size && fwrite(a + data_off, 1, data_size, fp) != data_size) {
+        printf("  FAILED (short write): ");
+        print_w(full);
+        printf("\n");
+        fclose(fp);
+        return 0;
+    }
+    fclose(fp);
+    printf("  ");
+    print_w(full);
+    printf(" (%lu bytes)\n", (unsigned long)data_size);
+    return 1;
+}
+
+/* Parse a 7ZBA archive and write every entry under outdir.
+ * Returns the number of files written, or -1 on a malformed archive. */
+static long unpack_7zba(const unsigned char *a, uint64_t asize, const wchar_t *outdir) {
+    if (asize < 12) return -1;
+    uint32_t count = rd32(a + 4);
+    if (count == 0 || count > 0x100000u) return -1;
+    if (asize < 8 + (uint64_t)16 * count) return -1;
+    long written = 0;
+    for (uint32_t i = 0; i < count; i++) {
+        const unsigned char *e = a + 8 + (uint64_t)16 * i;
+        if (unpack_write_entry(a, asize, rd32(e), rd32(e + 4), rd32(e + 8), rd32(e + 12), outdir))
+            written++;
+    }
+    return written;
+}
+
+/* Unpack an ONRAMADV container into outdir. Returns 0 on success. */
+static int unpack_container_w(const wchar_t *container, const wchar_t *outdir) {
+    char can[MAX_PATH * 2];
+    w2a(can, sizeof can, container);
+    uint64_t fsize = 0;
+    unsigned char *img = slurp(can, &fsize);
+    if (!img) {
+        printf("ERROR: cannot read file: ");
+        print_w(container);
+        printf("\n");
+        return 1;
+    }
+    uint64_t rawOff = 0, rawSize = 0;
+    uint32_t vaddr = 0;
+    if (!pe_find_7zrt(img, fsize, &rawOff, &rawSize, &vaddr)) {
+        printf("ERROR: no .7zrt section - not an ONRAMADV container\n");
+        free(img);
+        return 1;
+    }
+    const unsigned char *sect = img + rawOff;
+    uint64_t imagebase = pe_imagebase(img, fsize);
+
+    uint64_t aOff = 0, aSize = 0;
+    if (!find_archive(sect, rawSize, imagebase, vaddr, &aOff, &aSize)) {
+        printf("ERROR: no embedded archive found in .7zrt section\n");
+        free(img);
+        return 1;
+    }
+    const unsigned char *a = sect + aOff;
+    uint64_t asize = aSize;
+    unsigned char *decomp = NULL;
+
+    if (asize >= 4 && memcmp(a, "7ZBA", 4) == 0) {
+        printf("Format: 7ZBA (uncompressed archive, %llu bytes)\n",
+               (unsigned long long)asize);
+    } else if (asize >= 16 && memcmp(a, "7ZCL", 4) == 0) {
+        uint64_t uncomp = (uint64_t)rd32(a + 4) | ((uint64_t)rd32(a + 8) << 32);
+        uint32_t comp_len = rd32(a + 12);
+        if (uncomp == 0 || uncomp > 0x20000000u || comp_len < 14 ||
+            asize < 16 + (uint64_t)comp_len) {
+            printf("ERROR: bad 7ZCL header (uncomp=%llu comp_len=%lu)\n",
+                   (unsigned long long)uncomp, (unsigned long)comp_len);
+            free(img);
+            return 1;
+        }
+        printf("Format: 7ZCL (LZMA, %llu bytes uncompressed)\n",
+               (unsigned long long)uncomp);
+        decomp = (unsigned char *)malloc((size_t)uncomp);
+        if (!decomp) {
+            printf("ERROR: out of memory\n");
+            free(img);
+            return 1;
+        }
+        const unsigned char *blob = a + 16;
+        SizeT destLen = (SizeT)uncomp;
+        SizeT srcLen = (SizeT)(comp_len - 13);
+        ELzmaStatus status = LZMA_STATUS_NOT_FINISHED;
+        ISzAlloc alloc;
+        alloc.Alloc = u_alloc;
+        alloc.Free = u_free;
+        SRes res = LzmaDecode(decomp, &destLen, blob + 13, &srcLen, blob, 5,
+                              LZMA_FINISH_END, &status, &alloc);
+        if (res != SZ_OK || (size_t)destLen != (size_t)uncomp) {
+            printf("ERROR: LZMA decode failed (res=%d status=%d destLen=%lu)\n",
+                   (int)res, (int)status, (unsigned long)destLen);
+            free(decomp);
+            free(img);
+            return 1;
+        }
+        a = decomp;
+        asize = (size_t)uncomp;
+    } else {
+        printf("ERROR: unknown archive magic in .7zrt section\n");
+        free(img);
+        return 1;
+    }
+
+    wmkdirs(outdir);
+    long n = unpack_7zba(a, asize, outdir);
+    if (n < 0) {
+        printf("ERROR: malformed 7ZBA archive\n");
+    } else {
+        printf("Done: %ld file(s) written to ", n);
+        print_w(outdir);
+        printf("\n");
+    }
+    free(decomp);
+    free(img);
+    return n >= 0 ? 0 : 1;
+}
+
+/* CLI mode: unpack <container.exe> <outdir>. Called from WinMain. */
+static int unpack_main(int argc, wchar_t **wargv) {
+    if (argc < 2) {
+        printf("usage: 7zboxgui unpack <container.exe> <outdir>\n");
+        return 1;
+    }
+    return unpack_container_w(wargv[0], wargv[1]);
+}
+
+/* File menu: manually unpack an ONRAMADV container (extract the archive
+ * embedded in its .7zrt section). */
+static void do_unpackadv(void) {
+    wchar_t container[MAX_PATH] = L"";
+    OPENFILENAMEW ofn;
+    memset(&ofn, 0, sizeof ofn);
+    ofn.lStructSize = sizeof ofn;
+    ofn.hwndOwner = g_hMain;
+    ofn.lpstrFilter = L"Executable (*.exe)\0*.exe\0All files (*.*)\0*.*\0";
+    ofn.lpstrFile = container;
+    ofn.nMaxFile = MAX_PATH;
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
+    ofn.lpstrTitle = L"Select the ONRAMADV container to unpack";
+    if (!GetOpenFileNameW(&ofn)) return;
+
+    /* Ask for the output folder, starting in the container's directory. */
+    wchar_t outdir[MAX_PATH] = L"";
+    {
+        wchar_t dir[MAX_PATH];
+        wcscpy(dir, container);
+        wchar_t *slash = wcsrchr(dir, L'\\');
+        if (slash) *slash = 0; else wcscpy(dir, L".");
+        BROWSEINFOW bi;
+        memset(&bi, 0, sizeof bi);
+        bi.hwndOwner = g_hMain;
+        bi.lpszTitle = L"Select the output folder for the unpacked files";
+        bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
+        bi.pidlRoot = ILCreateFromPathW(dir);
+        LPITEMIDLIST pidl = SHBrowseForFolderW(&bi);
+        if (pidl) {
+            if (!SHGetPathFromIDListW(pidl, outdir)) outdir[0] = 0;
+            CoTaskMemFree(pidl);
+        }
+        if (bi.pidlRoot) CoTaskMemFree((LPVOID)bi.pidlRoot);
+    }
+    if (!outdir[0]) return; /* cancelled */
+
+    /* Show progress in the Log tab, then run the CLI mode as a child. */
+    TabCtrl_SetCurSel(g_hTab, 1);
+    show_page(0);
+    char **argv = (char **)malloc(sizeof(char *) * 3);
+    if (!argv) return;
+    argv[0] = dup_a(L"unpack");
+    argv[1] = dup_a(container);
+    argv[2] = dup_a(outdir);
+    run_async(1, 3, argv);
+}
 /* ---- window procedure ---- */
+
 
 static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
@@ -1124,6 +1504,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         case IDM_HELPUSE:   show_help();        return 0;
         case IDM_ABOUTBOX:  show_aboutbox();    return 0;
         case IDM_LICENSE:   show_license();     return 0;
+        case IDM_UNPACKADV: do_unpackadv();     return 0;
         }
         return 0;
     }
@@ -1209,6 +1590,11 @@ int WINAPI WinMain(HINSTANCE hinst, HINSTANCE prev, LPSTR cmd, int show) {
         int wargc = 0;
         LPWSTR *wargv = CommandLineToArgvW(GetCommandLineW(), &wargc);
         if (wargv && wargc > 1) {
+            if (_wcsicmp(wargv[1], L"unpack") == 0) {
+                int rc = unpack_main(wargc - 2, wargv + 2);
+                LocalFree(wargv);
+                return rc;
+            }
             setup_embedded_7z();
             int is_pack = (wargc > 1 && _wcsicmp(wargv[1], L"pack") == 0);
             int has_loader = 0;
