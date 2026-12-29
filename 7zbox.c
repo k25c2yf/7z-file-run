@@ -509,10 +509,13 @@ static unsigned char *make_merged_rsrc(const unsigned char *loader, size_t llen,
     rblob man = rsrc_get(lbase, lva, lrs, R_MANIFEST, 1);
     if (man.p && man.len) { leaves[n].type = R_MANIFEST; leaves[n].id = 1; leaves[n].data = man.p; leaves[n].len = man.len; n++; }
 
-    /* loader's embedded VFS hook DLL (R_RCDATA id 1). Must survive the icon
-     * merge, or the packed container loses its virtual file system. */
-    rblob rc = rsrc_get(lbase, lva, lrs, R_RCDATA, 1);
-    if (rc.p && rc.len && n < 63) { leaves[n].type = R_RCDATA; leaves[n].id = 1; leaves[n].data = rc.p; leaves[n].len = rc.len; n++; }
+    /* loader's embedded VFS hook DLL (R_RCDATA id 1) plus the optional MinGW
+     * runtime DLLs it imports (ids 2 and 3). All must survive the icon merge,
+     * or the packed container loses its virtual file system. */
+    for (uint16_t rid = 1; rid <= 3 && n < 63; rid++) {
+        rblob rc = rsrc_get(lbase, lva, lrs, R_RCDATA, rid);
+        if (rc.p && rc.len) { leaves[n].type = R_RCDATA; leaves[n].id = rid; leaves[n].data = rc.p; leaves[n].len = rc.len; n++; }
+    }
 
     /* app icon: pick the app's primary group icon. Most apps have a single
      * group icon (id 1); some (e.g. Notepad2) ship several. Choose the one with

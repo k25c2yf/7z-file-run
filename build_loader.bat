@@ -131,8 +131,20 @@ if exist "%~dp0vfs\%HOOKDLL%" (
     echo Embedding %HOOKDLL% into %OUT%...
     copy /Y "%~dp0vfs\%HOOKDLL%" "%OBJ_DIR%\vfs_hook.dll" >nul
     if errorlevel 1 exit /b 1
+    REM 32-bit hook imports MinGW's shared libgcc and winpthread. Embed them
+    REM (RCDATA 2 and 3) so the loader can extract them to the temp dir and the
+    REM game directory stays clean. The 64-bit hook is linked without them.
+    echo 1 RCDATA "vfs_hook.dll" > "%OBJ_DIR%\vfs_hook_build.rc"
+    if "%ARCH%"=="x86" (
+        copy /Y "%USERPROFILE%\tools\mingw32\bin\libgcc_s_dw2-1.dll" "%OBJ_DIR%\libgcc_s_dw2-1.dll" >nul
+        if errorlevel 1 exit /b 1
+        copy /Y "%USERPROFILE%\tools\mingw32\bin\libwinpthread-1.dll" "%OBJ_DIR%\libwinpthread-1.dll" >nul
+        if errorlevel 1 exit /b 1
+        echo 2 RCDATA "libgcc_s_dw2-1.dll" >> "%OBJ_DIR%\vfs_hook_build.rc"
+        echo 3 RCDATA "libwinpthread-1.dll" >> "%OBJ_DIR%\vfs_hook_build.rc"
+    )
     pushd "%OBJ_DIR%"
-    windres -O coff -i "%~dp0vfs\vfs_hook.rc" -o "%OBJ_DIR%\vfs_res.o"
+    windres -O coff -i "%OBJ_DIR%\vfs_hook_build.rc" -o "%OBJ_DIR%\vfs_res.o"
     if errorlevel 1 (
         popd
         exit /b 1

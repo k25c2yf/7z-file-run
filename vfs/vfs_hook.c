@@ -18,6 +18,7 @@
  */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdarg.h>
@@ -211,11 +212,13 @@ static RAMH *ram_h(HANDLE h) {
     return r->active ? r : NULL;
 }
 
+static void cfm_log(const wchar_t *fmt, ...);
 typedef BOOL (WINAPI *PFN_ReadFile)(HANDLE, LPVOID, DWORD, LPDWORD, LPOVERLAPPED);
 static PFN_ReadFile Real_ReadFile = NULL;
 static BOOL WINAPI Hook_ReadFile(HANDLE h, LPVOID buf, DWORD n, LPDWORD read, LPOVERLAPPED ov) {
     RAMH *r = ram_h(h);
     if (!r) return Real_ReadFile(h, buf, n, read, ov);
+    cfm_log(L"RAM ReadFile h=%08lx n=%lu pos=%lu ov=%d", (unsigned long)h, (unsigned long)n, (unsigned long)r->pos, ov ? 1 : 0);
     if (ov) { SetLastError(ERROR_NOT_SUPPORTED); return FALSE; }
     unsigned long long avail = (r->pos < r->f->size) ? r->f->size - r->pos : 0;
     DWORD take = (avail < n) ? (DWORD)avail : n;
@@ -230,6 +233,7 @@ static PFN_SetFilePointer Real_SetFilePointer = NULL;
 static DWORD WINAPI Hook_SetFilePointer(HANDLE h, LONG dist, PLONG distHi, DWORD method) {
     RAMH *r = ram_h(h);
     if (!r) return Real_SetFilePointer(h, dist, distHi, method);
+    cfm_log(L"RAM SetFilePointer h=%08lx dist=%ld method=%lu", (unsigned long)h, (long)dist, (unsigned long)method);
     long long d = dist; if (distHi) d |= ((long long)(*distHi)) << 32;
     long long base = (method == FILE_END) ? (long long)r->f->size
                    : (method == FILE_CURRENT) ? (long long)r->pos : 0;
@@ -259,6 +263,7 @@ static PFN_GetFileSizeEx Real_GetFileSizeEx = NULL;
 static BOOL WINAPI Hook_GetFileSizeEx(HANDLE h, PLARGE_INTEGER sz) {
     RAMH *r = ram_h(h);
     if (!r) return Real_GetFileSizeEx(h, sz);
+    cfm_log(L"RAM GetFileSizeEx h=%08lx size=%lu", (unsigned long)h, (unsigned long)r->f->size);
     if (sz) sz->QuadPart = (long long)r->f->size;
     return TRUE;
 }
@@ -268,17 +273,77 @@ static PFN_GetFileSize Real_GetFileSize = NULL;
 static DWORD WINAPI Hook_GetFileSize(HANDLE h, LPDWORD hi) {
     RAMH *r = ram_h(h);
     if (!r) return Real_GetFileSize(h, hi);
+    cfm_log(L"RAM GetFileSize h=%08lx size=%lu", (unsigned long)h, (unsigned long)r->f->size);
     if (hi) *hi = (DWORD)(r->f->size >> 32);
     return (DWORD)r->f->size;
 }
 
+typedef DWORD (WINAPI *PFN_GetFileType)(HANDLE);
+static PFN_GetFileType Real_GetFileType = NULL;
+static DWORD WINAPI Hook_GetFileType(HANDLE h) {
+    RAMH *r = ram_h(h);
+    if (r) { cfm_log(L"RAM GetFileType h=%08lx -> FILE_TYPE_DISK", (unsigned long)h); return 0x0001; }
+    return Real_GetFileType(h);
+}
+typedef BOOL (WINAPI *PFN_GetFileInformationByHandle)(HANDLE, LPBY_HANDLE_FILE_INFORMATION);
+static PFN_GetFileInformationByHandle Real_GetFileInformationByHandle = NULL;
+static BOOL WINAPI Hook_GetFileInformationByHandle(HANDLE h, LPBY_HANDLE_FILE_INFORMATION info) {
+    RAMH *r = ram_h(h);
+    if (!r) return Real_GetFileInformationByHandle(h, info);
+    cfm_log(L"RAM GetFileInformationByHandle h=%08lx size=%lu", (unsigned long)h, (unsigned long)r->f->size);
+    if (info) {
+        memset(info, 0, sizeof *info);
+        info->dwFileAttributes = FILE_ATTRIBUTE_NORMAL;
+        info->nFileSizeLow = (DWORD)r->f->size;
+        info->nFileSizeHigh = (DWORD)(r->f->size >> 32);
+        info->nNumberOfLinks = 1;
+    }
+    return TRUE;
+}
 typedef BOOL (WINAPI *PFN_CloseHandle)(HANDLE);
 static PFN_CloseHandle Real_CloseHandle = NULL;
 static BOOL WINAPI Hook_CloseHandle(HANDLE h) {
     RAMH *r = ram_h(h);
     if (!r) return Real_CloseHandle(h);
+    cfm_log(L"RAM CloseHandle h=%08lx", (unsigned long)h);
     r->active = 0;
     return TRUE;
+}
+
+/* ---------------- diagnostic: CreateFileMapping trace ----------------
+ * Gated behind ZBOX_VFS_DBG (off by default) and capped, because the engine
+ * issues CreateFileMapping at a very high rate and an ungated trace filled a
+ * 1.7 GB log in minutes. Set ZBOX_VFS_DBG=1 in the launching environment to
+ * capture a bounded trace for debugging. */
+static int g_cfmlog_busy = 0;
+static int g_cfmdbg = 0;
+static long g_cfmlog_lines = 0;
+#define CFMLOG_MAX_LINES 300000
+static void cfm_log(const wchar_t *fmt, ...) {
+    if (!g_cfmdbg) return;
+    if (g_cfmlog_lines >= CFMLOG_MAX_LINES) return;
+    if (g_cfmlog_busy) return;
+    g_cfmlog_busy = 1;
+    g_cfmlog_lines++;
+    wchar_t path[MAX_PATH];
+    DWORD tn = GetTempPathW(MAX_PATH, path);
+    if (tn && tn < MAX_PATH) {
+        trim_slash(path);
+        wchar_t full[MAX_PATH * 2];
+        wsprintfW(full, L"%s\\7zbox_cfm_dbg.txt", path);
+        HANDLE h = CreateFileW(full, FILE_APPEND_DATA,
+                               FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_ALWAYS,
+                               FILE_ATTRIBUTE_NORMAL, NULL);
+        if (h != INVALID_HANDLE_VALUE) {
+            wchar_t line[1024];
+            va_list ap; va_start(ap, fmt); wvsprintfW(line, fmt, ap); va_end(ap);
+            DWORD wr = 0;
+            WriteFile(h, line, (DWORD)(wcslen(line) * 2), &wr, NULL);
+            WriteFile(h, L"\r\n", 4, &wr, NULL);
+            CloseHandle(h);
+        }
+    }
+    g_cfmlog_busy = 0;
 }
 
 /* ---------------- CreateFileMappingW / A (ONRAM mmap) ----------------
@@ -303,19 +368,26 @@ static PFN_UnmapViewOfFile Real_UnmapViewOfFile = NULL;
 /* Core: build a pagefile-backed section filled with the RAM file's data.
  * Returns NULL when not applicable or on failure (caller falls through). */
 static HANDLE ram_mapping(RAMFILE *rf, LPSECURITY_ATTRIBUTES sa, DWORD maxHi, DWORD maxLo) {
-    if (!rf || !Real_CreateFileMappingW || !Real_MapViewOfFile || !Real_UnmapViewOfFile) return NULL;
+    if (!rf || !Real_CreateFileMappingW || !Real_MapViewOfFile || !Real_UnmapViewOfFile) {
+        cfm_log(L"  ram_mapping skip: rf=%08lx RealCFMW=%08lx MvOF=%08lx UnmapVOF=%08lx",
+                (unsigned long)rf, (unsigned long)Real_CreateFileMappingW, (unsigned long)Real_MapViewOfFile, (unsigned long)Real_UnmapViewOfFile);
+        return NULL;
+    }
     unsigned long long sz = rf->size;
     DWORD lo = maxLo ? maxLo : (DWORD)sz;
     DWORD hi = maxHi ? maxHi : (DWORD)(sz >> 32);
+    cfm_log(L"  ram_mapping: size=%lu hi=%lu lo=%lu", (unsigned long)sz, hi, lo);
     HANDLE sec = Real_CreateFileMappingW(INVALID_HANDLE_VALUE, sa, PAGE_READWRITE, hi, lo, NULL);
-    if (!sec) return NULL;
+    if (!sec) { cfm_log(L"  ram_mapping: CreateFileMappingW(INVALID) FAILED err=%lu", (unsigned long)GetLastError()); return NULL; }
     LPVOID v = Real_MapViewOfFile(sec, FILE_MAP_WRITE | FILE_MAP_READ, 0, 0, 0);
     if (v) {
         unsigned long long fill = sz < (unsigned long long)lo ? sz : lo;
         if (fill) memcpy(v, rf->data, (size_t)fill);
         Real_UnmapViewOfFile(v);
+        cfm_log(L"  ram_mapping: filled %lu bytes -> ok", (unsigned long)fill);
         return sec;
     }
+    cfm_log(L"  ram_mapping: MapViewOfFile FAILED err=%lu", (unsigned long)GetLastError());
     Real_CloseHandle(sec);
     return NULL;
 }
@@ -323,31 +395,71 @@ static HANDLE ram_mapping(RAMFILE *rf, LPSECURITY_ATTRIBUTES sa, DWORD maxHi, DW
 static HANDLE WINAPI Hook_CreateFileMappingW(HANDLE hFile, LPSECURITY_ATTRIBUTES sa, DWORD prot,
                                              DWORD maxHi, DWORD maxLo, LPCWSTR name) {
     RAMH *r = ram_h(hFile);
+    if (!name || r)
+        cfm_log(L"CFMW hFile=%08lx ram=%d name=%d maxHi=%08lx maxLo=%08lx caller=%08lx Real=%08lx",
+                (unsigned long)hFile, r ? 1 : 0, name ? 1 : 0, maxHi, maxLo,
+                (unsigned long)__builtin_return_address(0), (unsigned long)Real_CreateFileMappingW);
     if (r && !name) {
         HANDLE sec = ram_mapping(r->f, sa, maxHi, maxLo);
-        if (sec) return sec;
+        if (sec) { cfm_log(L"CFMW -> ram section %08lx", (unsigned long)sec); return sec; }
     }
-    return Real_CreateFileMappingW(hFile, sa, prot, maxHi, maxLo, name);
+    if (!Real_CreateFileMappingW) { cfm_log(L"CFMW !! Real_CreateFileMappingW is NULL"); return NULL; }
+    {
+        HANDLE ret = Real_CreateFileMappingW(hFile, sa, prot, maxHi, maxLo, name);
+        if (r) cfm_log(L"CFMW fallthrough -> %08lx err=%lu", (unsigned long)ret, (unsigned long)GetLastError());
+        return ret;
+    }
 }
 
 static HANDLE WINAPI Hook_CreateFileMappingA(HANDLE hFile, LPSECURITY_ATTRIBUTES sa, DWORD prot,
                                              DWORD maxHi, DWORD maxLo, LPCSTR name) {
     RAMH *r = ram_h(hFile);
+    if (!name || r)
+        cfm_log(L"CFMA hFile=%08lx ram=%d name=%d maxHi=%08lx maxLo=%08lx caller=%08lx Real=%08lx",
+                (unsigned long)hFile, r ? 1 : 0, name ? 1 : 0, maxHi, maxLo,
+                (unsigned long)__builtin_return_address(0), (unsigned long)Real_CreateFileMappingA);
     if (r && !name) {
         HANDLE sec = ram_mapping(r->f, sa, maxHi, maxLo);
-        if (sec) return sec;
+        if (sec) { cfm_log(L"CFMA -> ram section %08lx", (unsigned long)sec); return sec; }
     }
-    return Real_CreateFileMappingA(hFile, sa, prot, maxHi, maxLo, name);
+    if (!Real_CreateFileMappingA) { cfm_log(L"CFMA !! Real_CreateFileMappingA is NULL"); return NULL; }
+    {
+        HANDLE ret = Real_CreateFileMappingA(hFile, sa, prot, maxHi, maxLo, name);
+        if (r) cfm_log(L"CFMA fallthrough -> %08lx err=%lu", (unsigned long)ret, (unsigned long)GetLastError());
+        return ret;
+    }
 }
 
 /* ---------------- CreateFileW ---------------- */
+/* True if the path ends in a movie/archive extension (debug tracing only). */
+static int path_is_media(const wchar_t *p) {
+    if (!p) return 0;
+    static const wchar_t *exts[] = { L".mpg", L".mpeg", L".mov", L".wmv", L".avi", L".mp4", L".arc", NULL };
+    size_t pl = wcslen(p);
+    for (int i = 0; exts[i]; i++) {
+        size_t el = wcslen(exts[i]);
+        if (pl >= el && _wcsicmp(p + pl - el, exts[i]) == 0) return 1;
+    }
+    return 0;
+}
 typedef HANDLE (WINAPI *PFN_CreateFileW)(LPCWSTR, DWORD, DWORD, LPSECURITY_ATTRIBUTES, DWORD, DWORD, HANDLE);
 static PFN_CreateFileW Real_CreateFileW = NULL;
+static __thread int g_cfwDepth = 0;
 static HANDLE WINAPI Hook_CreateFileW(LPCWSTR name, DWORD access, DWORD share, LPSECURITY_ATTRIBUTES sa,
                                        DWORD disp, DWORD flags, HANDLE templ) {
+    /* A hook probe (FindFirstFileW/GetFileAttributesW) can re-enter this
+     * function through either the kernel32 or kernelbase detour. Passing that
+     * nested open back through the hook makes an exclusive save open collide
+     * with itself and return ERROR_ACCESS_DENIED, which the engine reports as
+     * a bogus "disk full". Thread-local so the guard survives both detours. */
+    if (g_cfwDepth) return Real_CreateFileW(name, access, share, sa, disp, flags, templ);
+    g_cfwDepth++;
     if (g_onram && name && (access & GENERIC_WRITE) == 0 &&
         (disp == OPEN_EXISTING || disp == OPEN_ALWAYS)) {
         RAMFILE *rf = ram_find(name);
+        if (path_is_media(name))
+            cfm_log(L"CFW media open path=%ls ram=%d disp=%lu",
+                    name, rf ? 1 : 0, (unsigned long)disp);
         if (rf) return ram_open(rf);
     }
     wchar_t alt[MAX_PATH * 2];
@@ -371,6 +483,7 @@ static HANDLE WINAPI Hook_CreateFileW(LPCWSTR name, DWORD access, DWORD share, L
             h = Real_CreateFileW(sp, access, share, sa, disp, flags, templ);
         }
     }
+    g_cfwDepth--;
     return h;
 }
 
@@ -381,6 +494,14 @@ static HANDLE WINAPI Hook_CreateFileA(LPCSTR name, DWORD access, DWORD share, LP
                                        DWORD disp, DWORD flags, HANDLE templ) {
     wchar_t w[MAX_PATH * 2]; w[0] = 0;
     if (name) MultiByteToWideChar(CP_ACP, 0, name, -1, w, MAX_PATH * 2);
+    if (g_onram && w[0] && (access & GENERIC_WRITE) == 0 &&
+        (disp == OPEN_EXISTING || disp == OPEN_ALWAYS)) {
+        RAMFILE *rf = ram_find(w);
+        if (path_is_media(w))
+            cfm_log(L"CFA media open path=%ls ram=%d disp=%lu",
+                    w, rf ? 1 : 0, (unsigned long)disp);
+        if (rf) return ram_open(rf);
+    }
     wchar_t alt[MAX_PATH * 2];
     if (w[0] && should_redirect(w, alt, MAX_PATH * 2)) {
         char aalt[MAX_PATH * 2];
@@ -465,7 +586,7 @@ static BOOL WINAPI Hook_CopyFileW(LPCWSTR from, LPCWSTR to, BOOL fail) {
 }
 
 /* ---------------- FindFirstFileW / ExW (merge dataDir + exeDir listings) ---------------- */
-typedef struct { int active; HANDLE hD, hE; wchar_t patE[MAX_PATH * 2]; wchar_t dir[MAX_PATH * 2]; int phase; int ramIdx; } MERGE;
+typedef struct { int active; HANDLE hD, hE; wchar_t patE[MAX_PATH * 2]; wchar_t dir[MAX_PATH * 2]; wchar_t wild[MAX_PATH]; int phase; int ramIdx; } MERGE;
 static MERGE g_merges[64];
 
 static MERGE *merge_new(void) {
@@ -534,7 +655,17 @@ static HANDLE WINAPI Hook_FindFirstFileW(LPCWSTR pat, LPWIN32_FIND_DATAW fd) {
     if (!m) return Real_FindFirstFileW(pat, fd);
     /* remember the exeDir directory prefix so dup_in_exe can test names */
     const wchar_t *sl = wcsrchr(alt, L'\\');
-    if (sl) { wchar_t dir[MAX_PATH * 2]; size_t dl = (size_t)(sl - alt); if (dl >= MAX_PATH * 2) dl = MAX_PATH * 2 - 1; wcsncpy(dir, alt, dl); dir[dl] = 0; wsprintfW(m->patE, L"%s\\%%s", dir); wcsncpy(m->dir, dir, MAX_PATH * 2 - 1); m->dir[MAX_PATH * 2 - 1] = 0; }
+    if (sl) {
+        wchar_t dir[MAX_PATH * 2];
+        size_t dl = (size_t)(sl - alt);
+        if (dl >= MAX_PATH * 2) dl = MAX_PATH * 2 - 1;
+        wcsncpy(dir, alt, dl); dir[dl] = 0;
+        wsprintfW(m->patE, L"%s\\%%s", dir);
+        wcsncpy(m->dir, dir, MAX_PATH * 2 - 1); m->dir[MAX_PATH * 2 - 1] = 0;
+        /* Keep the caller's wildcard. Replacing it with "*" hides archives
+         * such as data05???.arc behind the first unrelated dataDir entry. */
+        wcsncpy(m->wild, sl + 1, MAX_PATH - 1); m->wild[MAX_PATH - 1] = 0;
+    }
     m->ramIdx = 0;
     m->hD = Real_FindFirstFileW(pat, fd);
     m->hE = INVALID_HANDLE_VALUE;
@@ -564,9 +695,9 @@ static BOOL WINAPI Hook_FindNextFileW(HANDLE h, LPWIN32_FIND_DATAW fd) {
     if (m->phase == 0) {
         while (Real_FindNextFileW(m->hD, fd)) { if (!dup_in_exe(m, fd->cFileName)) return TRUE; }
         Real_FindClose(m->hD); m->hD = INVALID_HANDLE_VALUE; m->phase = 1;
-        /* rebuild the exeDir pattern from the stored prefix */
+        /* Continue with the original wildcard, not every file in exeDir. */
         wchar_t pat[MAX_PATH * 2];
-        wsprintfW(pat, m->patE, L"*");
+        wsprintfW(pat, m->patE, m->wild[0] ? m->wild : L"*");
         m->hE = Real_FindFirstFileW(pat, fd);
         if (m->hE != INVALID_HANDLE_VALUE) return TRUE;
         m->phase = 2;
@@ -577,6 +708,13 @@ static BOOL WINAPI Hook_FindNextFileW(HANDLE h, LPWIN32_FIND_DATAW fd) {
         m->phase = 2;
     }
     return ram_next(m, fd) ? TRUE : FALSE;
+}
+
+typedef HANDLE (WINAPI *PFN_FindFirstFileExW)(LPCWSTR, int, LPVOID, int, LPVOID, DWORD);
+static PFN_FindFirstFileExW Real_FindFirstFileExW = NULL;
+static HANDLE WINAPI Hook_FindFirstFileExW(LPCWSTR pat, int lvl, LPVOID fd, int op, LPVOID filt, DWORD fl) {
+    if (!Real_FindFirstFileExW) return INVALID_HANDLE_VALUE;
+    return Real_FindFirstFileExW(pat, lvl, fd, op, filt, fl);
 }
 
 static BOOL WINAPI Hook_FindClose(HANDLE h) {
@@ -828,6 +966,11 @@ static void install(void) {
     }
     if (g_exeLen == 0 || (g_dataDir[0] == 0 && !g_onram)) return;
     if (MH_Initialize() != MH_OK) return;
+    {
+        wchar_t dbg[8] = {0};
+        if (GetEnvironmentVariableW(L"ZBOX_VFS_DBG", dbg, 8) > 0) g_cfmdbg = 1;
+    }
+    cfm_log(L"=== install: onram=%d ramCount=%d exeDir=%s", g_onram ? 1 : 0, g_ramCount, g_exeDir);
     /* kernelbase first, then kernel32. Modern 64-bit apps resolve the file APIs
      * from kernelbase directly, so hooking only kernel32 misses them. The
      * trampoline (Real_*) must come from kernelbase ONLY: kernel32's own
@@ -844,6 +987,8 @@ static void install(void) {
         hook_one(m, "SetFilePointerEx", (LPVOID)Hook_SetFilePointerEx, cap ? NULL : (LPVOID *)&Real_SetFilePointerEx);
         hook_one(m, "GetFileSize", (LPVOID)Hook_GetFileSize, cap ? NULL : (LPVOID *)&Real_GetFileSize);
         hook_one(m, "GetFileSizeEx", (LPVOID)Hook_GetFileSizeEx, cap ? NULL : (LPVOID *)&Real_GetFileSizeEx);
+        hook_one(m, "GetFileType", (LPVOID)Hook_GetFileType, cap ? NULL : (LPVOID *)&Real_GetFileType);
+        hook_one(m, "GetFileInformationByHandle", (LPVOID)Hook_GetFileInformationByHandle, cap ? NULL : (LPVOID *)&Real_GetFileInformationByHandle);
         hook_one(m, "CloseHandle", (LPVOID)Hook_CloseHandle, cap ? NULL : (LPVOID *)&Real_CloseHandle);
         hook_one(m, "CreateFileA", (LPVOID)Hook_CreateFileA, cap ? NULL : (LPVOID *)&Real_CreateFileA);
         hook_one(m, "GetFileAttributesW", (LPVOID)Hook_GetFileAttributesW, cap ? NULL : (LPVOID *)&Real_GetFileAttributesW);
@@ -853,11 +998,36 @@ static void install(void) {
         hook_one(m, "MoveFileExW", (LPVOID)Hook_MoveFileExW, cap ? NULL : (LPVOID *)&Real_MoveFileExW);
         hook_one(m, "CopyFileW", (LPVOID)Hook_CopyFileW, cap ? NULL : (LPVOID *)&Real_CopyFileW);
         hook_one(m, "FindFirstFileW", (LPVOID)Hook_FindFirstFileW, cap ? NULL : (LPVOID *)&Real_FindFirstFileW);
+        if (mi == 0)
+            hook_one(m, "FindFirstFileExW", (LPVOID)Hook_FindFirstFileExW, (LPVOID *)&Real_FindFirstFileExW);
+        else if (!Real_FindFirstFileExW)
+            hook_one(m, "FindFirstFileExW", (LPVOID)Hook_FindFirstFileExW, (LPVOID *)&Real_FindFirstFileExW);
+        else
+            hook_one(m, "FindFirstFileExW", (LPVOID)Hook_FindFirstFileExW, NULL);
         hook_one(m, "FindNextFileW", (LPVOID)Hook_FindNextFileW, cap ? NULL : (LPVOID *)&Real_FindNextFileW);
         hook_one(m, "FindClose", (LPVOID)Hook_FindClose, cap ? NULL : (LPVOID *)&Real_FindClose);
-        hook_one(m, "CreateFileMappingW", (LPVOID)Hook_CreateFileMappingW, cap ? NULL : (LPVOID *)&Real_CreateFileMappingW);
-        hook_one(m, "CreateFileMappingA", (LPVOID)Hook_CreateFileMappingA, cap ? NULL : (LPVOID *)&Real_CreateFileMappingA);
+        /* CreateFileMappingW/A: kernelbase may not export the A entry point
+         * (observed on Windows: RealCFMA stayed NULL while kernel32's detour
+         * fired, so every CreateFileMappingA call returned NULL and D3D init
+         * failed). If the kernelbase pass left Real_* NULL, capture the
+         * trampoline from kernel32 instead. Safe: Real_* == NULL means
+         * kernelbase's entry is NOT hooked, so kernel32's export cannot
+         * forward into a hooked function (no recursion). */
+        if (mi == 0) {
+            hook_one(m, "CreateFileMappingW", (LPVOID)Hook_CreateFileMappingW, (LPVOID *)&Real_CreateFileMappingW);
+            hook_one(m, "CreateFileMappingA", (LPVOID)Hook_CreateFileMappingA, (LPVOID *)&Real_CreateFileMappingA);
+        } else {
+            if (!Real_CreateFileMappingW)
+                hook_one(m, "CreateFileMappingW", (LPVOID)Hook_CreateFileMappingW, (LPVOID *)&Real_CreateFileMappingW);
+            else
+                hook_one(m, "CreateFileMappingW", (LPVOID)Hook_CreateFileMappingW, NULL);
+            if (!Real_CreateFileMappingA)
+                hook_one(m, "CreateFileMappingA", (LPVOID)Hook_CreateFileMappingA, (LPVOID *)&Real_CreateFileMappingA);
+            else
+                hook_one(m, "CreateFileMappingA", (LPVOID)Hook_CreateFileMappingA, NULL);
+        }
     }
+    cfm_log(L"=== hooks installed: RealCFMW=%08lx RealCFMA=%08lx MvOF=%08lx", (unsigned long)Real_CreateFileMappingW, (unsigned long)Real_CreateFileMappingA, (unsigned long)Real_MapViewOfFile);
     /* MapViewOfFile / UnmapViewOfFile are NOT hooked (the section returned
      * above is real, so the app's mappings work natively); their addresses
      * are only needed to pre-fill the pagefile-backed section. */

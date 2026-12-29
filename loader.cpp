@@ -809,28 +809,53 @@ int main(int argc, char *argv[])
 
   // The VFS hook DLL is embedded in this loader as RT_RCDATA (id 1), so no DLL
   // has to sit next to the container EXE. Extract it to a temp file to inject.
+  // MinGW's shared libgcc/libwinpthread (ids 2 and 3, optional) are extracted
+  // beside it: the hook imports them, and the game directory must stay clean.
   wchar_t hookDll[MAX_PATH * 2];
-  hookDll[0] = 0;
+  wchar_t gccDll[MAX_PATH * 2];
+  wchar_t pthreadDll[MAX_PATH * 2];
+  hookDll[0] = gccDll[0] = pthreadDll[0] = 0;
   bool haveHook = false;
+  bool haveGcc = false, havePthread = false;
   {
-    HRSRC hr = FindResourceW(NULL, MAKEINTRESOURCEW(1), MAKEINTRESOURCEW(10));
-    if (hr) {
+    wchar_t tmp[MAX_PATH];
+    GetTempPathW(MAX_PATH, tmp);
+    struct { int id; wchar_t *path; bool *ok; const wchar_t *name; } rts[3] = {
+      { 1, hookDll, &haveHook, L"7zbox_vfs_%lu.dll" },
+      { 2, gccDll, &haveGcc, L"libgcc_s_dw2-1.dll" },
+      { 3, pthreadDll, &havePthread, L"libwinpthread-1.dll" },
+    };
+    for (int i = 0; i < 3; i++) {
+      HRSRC hr = FindResourceW(NULL, MAKEINTRESOURCEW(rts[i].id), MAKEINTRESOURCEW(10));
+      if (!hr) continue;
       HGLOBAL hg = LoadResource(NULL, hr);
       DWORD sz = SizeofResource(NULL, hr);
       void *p = hg ? LockResource(hg) : NULL;
-      if (p && sz) {
-        wchar_t tmp[MAX_PATH];
-        GetTempPathW(MAX_PATH, tmp);
-        swprintf(hookDll, MAX_PATH * 2, L"%ls7zbox_vfs_%lu.dll", tmp, GetCurrentProcessId());
-        HANDLE hf = CreateFileW(hookDll, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
-                                 FILE_ATTRIBUTE_NORMAL, NULL);
-        if (hf != INVALID_HANDLE_VALUE) {
-          DWORD wr = 0;
-          WriteFile(hf, p, sz, &wr, NULL);
-          CloseHandle(hf);
-          haveHook = (wr == sz);
-          if (!haveHook) DeleteFileW(hookDll);
-        }
+      if (!p || !sz) continue;
+      if (rts[i].id == 1)
+        swprintf(rts[i].path, MAX_PATH * 2, L"%ls7zbox_vfs_%lu.dll", tmp, GetCurrentProcessId());
+      else
+        swprintf(rts[i].path, MAX_PATH * 2, L"%ls%ls", tmp, rts[i].name);
+      HANDLE hf = CreateFileW(rts[i].path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
+                               FILE_ATTRIBUTE_NORMAL, NULL);
+      if (hf == INVALID_HANDLE_VALUE) { rts[i].path[0] = 0; continue; }
+      DWORD wr = 0;
+      WriteFile(hf, p, sz, &wr, NULL);
+      CloseHandle(hf);
+      *rts[i].ok = (wr == sz);
+      if (!*rts[i].ok) { DeleteFileW(rts[i].path); rts[i].path[0] = 0; }
+    }
+    {
+      wchar_t lg[MAX_PATH * 2];
+      GetTempPathW(MAX_PATH, lg);
+      wcscat(lg, L"7zbox_rt_dbg.txt");
+      HANDLE lf = CreateFileW(lg, GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+      if (lf != INVALID_HANDLE_VALUE) {
+        char buf[512];
+        int n = sprintf(buf, "hook=%d gcc=%d pthread=%d\r\nhook=%ls\r\ngcc=%ls\r\npt=%ls\r\n",
+                        haveHook ? 1 : 0, haveGcc ? 1 : 0, havePthread ? 1 : 0,
+                        hookDll, gccDll, pthreadDll);
+        DWORD w = 0; WriteFile(lf, buf, n, &w, NULL); CloseHandle(lf);
       }
     }
   }
@@ -854,7 +879,25 @@ int main(int argc, char *argv[])
   }
 
   // Inject the VFS hook DLL before the app runs, then resume it.
+  // Point the loader at %TEMP% first so the hook's MinGW runtime DLLs (extracted
+  // beside it) resolve without anything being dropped into the game directory.
   if (haveHook) {
+    if (haveGcc || havePthread) {
+      wchar_t tmpDir[MAX_PATH];
+      GetTempPathW(MAX_PATH, tmpDir);
+      size_t n = wcslen(tmpDir);
+      if (n && (tmpDir[n - 1] == L'\\' || tmpDir[n - 1] == L'/')) tmpDir[n - 1] = 0;
+      SIZE_T db = (wcslen(tmpDir) + 1) * sizeof(wchar_t);
+      LPVOID rd = VirtualAllocEx(pi.hProcess, NULL, db, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+      if (rd) {
+        WriteProcessMemory(pi.hProcess, rd, tmpDir, db, NULL);
+        HANDLE th = CreateRemoteThread(pi.hProcess, NULL, 0,
+            (LPTHREAD_START_ROUTINE)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "SetDllDirectoryW"),
+            rd, 0, NULL);
+        if (th) { WaitForSingleObject(th, 5000); CloseHandle(th); }
+        VirtualFreeEx(pi.hProcess, rd, 0, MEM_RELEASE);
+      }
+    }
     SIZE_T bytes = (wcslen(hookDll) + 1) * sizeof(wchar_t);
     LPVOID remote = VirtualAllocEx(pi.hProcess, NULL, bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
     if (remote) {
@@ -883,8 +926,10 @@ int main(int argc, char *argv[])
     RemoveDirectoryRecursive(dataDir);
   }
 
-  // Remove the extracted hook DLL (the app has exited, so it is no longer mapped).
+  // Remove the extracted hook DLL and its runtime (the app has exited).
   if (haveHook) DeleteFileW(hookDll);
+  if (haveGcc) DeleteFileW(gccDll);
+  if (havePthread) DeleteFileW(pthreadDll);
 
   // Remove the ONRAM payload (the app has exited, so it is no longer mapped).
   if (onram && ramPath[0]) DeleteFileW(ramPath);
