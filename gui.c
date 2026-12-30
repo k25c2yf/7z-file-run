@@ -806,13 +806,27 @@ static void do_pack(void) {
         MessageBoxW(g_hMain, S(S_WARN_FILL), L"7zBox", MB_ICONWARNING);
         return;
     }
-    static wchar_t vp[512][260];
-    static wchar_t src[512][MAX_PATH * 2];
-    int n = tree_collect(vp, src, 512);
-    if (n == 0) {
+    /* Count tree entries first, then allocate exactly that many slots.
+     * The old fixed 512-entry static arrays silently dropped every file
+     * beyond the cap (e.g. a 640-file folder lost 128 files with no warning).
+     * There is deliberately no hard limit now. */
+    int count = 0;
+    for (HTREEITEM c = TreeView_GetChild(g_hTree, g_hRoot); c;
+         c = TreeView_GetNextSibling(g_hTree, c))
+        count++;
+    if (count == 0) {
         MessageBoxW(g_hMain, S(S_WARN_NOFILES), L"7zBox", MB_ICONWARNING);
         return;
     }
+    wchar_t (*vp)[260] = (wchar_t (*)[260])malloc((size_t)count * sizeof *vp);
+    wchar_t (*src)[MAX_PATH * 2] =
+        (wchar_t (*)[MAX_PATH * 2])malloc((size_t)count * sizeof *src);
+    if (!vp || !src) {
+        free(vp); free(src);
+        MessageBoxW(g_hMain, S(S_WARN_FILL), L"7zBox", MB_ICONWARNING);
+        return;
+    }
+    int n = tree_collect(vp, src, count);
     /* Write the manifest (UTF-8, no BOM): one "virtual path \t source" per line.
      * The packer stages these into a temp dir and packs that. */
     wchar_t mfp[MAX_PATH];
@@ -822,6 +836,8 @@ static void do_pack(void) {
              (unsigned long)GetCurrentProcessId());
     FILE *f = _wfopen(mfn, L"wb");
     if (!f) {
+        free(vp);
+        free(src);
         MessageBoxW(g_hMain, S(S_WARN_FILL), L"7zBox", MB_ICONWARNING);
         return;
     }
@@ -837,6 +853,8 @@ static void do_pack(void) {
         free(u2);
     }
     fclose(f);
+    free(vp);
+    free(src);
 
     /* Pick the embedded loader matching the main EXE's bitness. */
     char maina[1024];
