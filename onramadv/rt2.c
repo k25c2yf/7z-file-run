@@ -48,6 +48,139 @@ typedef BOOL   (NTAPI *PFN_FindNextFileW)(HANDLE, void*);
 typedef BOOL   (NTAPI *PFN_FindClose)(HANDLE);
 typedef DWORD  (NTAPI *PFN_GetModuleFileNameW)(HANDLE, LPWSTR, DWORD);
 typedef DWORD  (NTAPI *PFN_GetFileType)(HANDLE);
+typedef void   (NTAPI *PFN_FlushInstructionCache)(HANDLE, LPCVOID, unsigned long);
+
+/* ---- NT native types (x86, freestanding) ---- */
+typedef long           NTSTATUS;
+typedef unsigned long  ULONG_NT;
+typedef unsigned short USHORT_NT;
+typedef unsigned char  UCHAR_NT;
+typedef unsigned long  ULONG_PTR_NT;   /* x86: 4 bytes */
+typedef void*          PVOID_NT;
+typedef HANDLE*        PHANDLE_NT;
+
+typedef struct { USHORT_NT Length; USHORT_NT MaximumLength; wchar_t *Buffer; } UNISTR_NT;
+typedef struct {
+    ULONG_NT Length; HANDLE RootDirectory; UNISTR_NT *ObjectName;
+    ULONG_NT Attributes; PVOID_NT SecurityDescriptor; PVOID_NT SecurityQualityOfService;
+} OBJATTR_NT;
+typedef struct { NTSTATUS Status; ULONG_PTR_NT Information; } IOSTAT_NT;  /* x86: 8 bytes */
+typedef struct { long long CreationTime, LastAccessTime, LastWriteTime, ChangeTime; ULONG_NT FileAttributes; ULONG_NT _pad; } FILEBASIC_NT;
+typedef struct { long long CreationTime, LastAccessTime, LastWriteTime, ChangeTime; long long AllocationSize, EndOfFile; ULONG_NT FileAttributes; ULONG_NT _pad; } FILENETOPEN_NT;
+typedef struct { long long AllocationSize; long long EndOfFile; ULONG_NT NumberOfLinks; UCHAR_NT DeletePending; UCHAR_NT Directory; USHORT_NT _pad; } FILESTDINFO_NT;
+typedef struct { long long CurrentByteOffset; } FILEPOSINFO_NT;
+typedef struct { long long AllocationSize; } FILEALLOCINFO_NT;
+typedef struct { long long EndOfFile; } FILEEOFINFO_NT;
+typedef struct { long long IndexNumber; } FILEINTERNAL_NT;
+typedef struct { ULONG_NT EaSize; } FILEEAINFO_NT;
+typedef struct { ULONG_NT AccessFlags; } FILEACCESS_NT;
+typedef struct { ULONG_NT Mode; } FILEMODE_NT;
+typedef struct { ULONG_NT AlignmentRequirement; } FILEALIGN_NT;
+typedef struct { ULONG_NT FileNameLength; wchar_t FileName[1]; } FILENAMEINFO_NT;
+/* FILE_ALL_INFORMATION prefix (x86) without the variable name tail. */
+typedef struct {
+    FILEBASIC_NT Basic;                 /* 40 */
+    FILESTDINFO_NT Standard;            /* 24 */
+    long long IndexNumber;              /* 8  FileInternal */
+    ULONG_NT EaSize;                    /* 4 */
+    ULONG_NT AccessFlags;               /* 4 */
+    long long CurrentByteOffset;        /* 8  FilePosition */
+    ULONG_NT Mode;                      /* 4 */
+    ULONG_NT AlignmentRequirement;      /* 4 */
+    ULONG_NT FileNameLength;            /* 4  start of FileNameInformation */
+} FILEALLINFO_NT;
+typedef struct { ULONG_NT DeviceType; ULONG_NT Characteristics; } FILEFSDEVICE_NT;
+typedef struct {
+    long long TotalAllocationUnits;
+    long long AvailableAllocationUnits;
+    ULONG_NT SectorsPerAllocationUnit;
+    ULONG_NT BytesPerSector;
+} FILEFSSIZE_NT;
+typedef struct {
+    long long TotalAllocationUnits;
+    long long CallerAvailableAllocationUnits;
+    long long ActualAvailableAllocationUnits;
+    ULONG_NT SectorsPerAllocationUnit;
+    ULONG_NT BytesPerSector;
+} FILEFSFULLSIZE_NT;
+typedef struct {
+    long long VolumeCreationTime;
+    ULONG_NT VolumeSerialNumber;
+    ULONG_NT VolumeLabelLength;
+    UCHAR_NT SupportsObjects;
+    UCHAR_NT _pad[3];
+} FILEFSVOL_NT;
+typedef struct {
+    ULONG_NT FileSystemAttributes;
+    ULONG_NT MaximumComponentNameLength;
+    ULONG_NT FileSystemNameLength;
+    wchar_t FileSystemName[6]; /* "NTFS" */
+} FILEFSATTR_NT;
+
+typedef struct { DWORD Characteristics; DWORD TimeDateStamp; WORD MajorVersion; WORD MinorVersion;
+    DWORD Name; DWORD Base; DWORD NumberOfFunctions; DWORD NumberOfNames;
+    DWORD AddressOfFunctions; DWORD AddressOfNames; DWORD AddressOfNameOrdinals; } IMAGE_EXPORT_DIRECTORY;
+
+#define STATUS_SUCCESS               ((NTSTATUS)0)
+#define STATUS_OBJECT_NAME_NOT_FOUND ((NTSTATUS)0xC0000034)
+#define STATUS_INVALID_INFO_CLASS    ((NTSTATUS)0xC0000003)
+#define STATUS_ACCESS_DENIED         ((NTSTATUS)0xC0000022)
+#define STATUS_INFO_LENGTH_MISMATCH  ((NTSTATUS)0xC0000004)
+
+#define FIC_BASIC        4
+#define FIC_STANDARD     5
+#define FIC_INTERNAL     6
+#define FIC_EA           7
+#define FIC_ACCESS       8
+#define FIC_NAME         9
+#define FIC_POSITION     14
+#define FIC_MODE         16
+#define FIC_ALIGNMENT    17
+#define FIC_ALL          18
+#define FIC_ALLOCATION   19
+#define FIC_EOF          20
+#define FIC_NETWORKOPEN  34
+#define FIC_VALIDLENGTH  39
+
+#define FILE_READ_DATA    0x00000001
+#define FILE_WRITE_DATA   0x00000002
+#define FILE_APPEND_DATA  0x00000004
+#define FILE_READ_ATTRIBUTES 0x00000080
+#define DELETE_ACCESS     0x00010000
+#define GENERIC_READ      0x80000000
+#define SEC_COMMIT        0x08000000
+
+typedef NTSTATUS (NTAPI *PFN_NtCreateFile)(PHANDLE_NT, ULONG_NT, OBJATTR_NT*, IOSTAT_NT*, long long*, ULONG_NT, ULONG_NT, ULONG_NT, ULONG_NT, PVOID_NT, ULONG_NT);
+typedef NTSTATUS (NTAPI *PFN_NtOpenFile)(PHANDLE_NT, ULONG_NT, OBJATTR_NT*, IOSTAT_NT*, ULONG_NT, ULONG_NT);
+typedef NTSTATUS (NTAPI *PFN_NtClose)(HANDLE);
+typedef NTSTATUS (NTAPI *PFN_NtReadFile)(HANDLE, HANDLE, PVOID_NT, PVOID_NT, IOSTAT_NT*, PVOID_NT, ULONG_NT, long long*, ULONG_NT*);
+typedef NTSTATUS (NTAPI *PFN_NtQueryInformationFile)(HANDLE, IOSTAT_NT*, PVOID_NT, ULONG_NT, ULONG_NT);
+typedef NTSTATUS (NTAPI *PFN_NtSetInformationFile)(HANDLE, IOSTAT_NT*, PVOID_NT, ULONG_NT, ULONG_NT);
+typedef NTSTATUS (NTAPI *PFN_NtQueryAttributesFile)(OBJATTR_NT*, FILEBASIC_NT*);
+typedef NTSTATUS (NTAPI *PFN_NtQueryFullAttributesFile)(OBJATTR_NT*, FILENETOPEN_NT*);
+typedef NTSTATUS (NTAPI *PFN_NtCreateSection)(PHANDLE_NT, ULONG_NT, OBJATTR_NT*, long long*, ULONG_NT, ULONG_NT, HANDLE);
+typedef NTSTATUS (NTAPI *PFN_NtFlushBuffersFile)(HANDLE, IOSTAT_NT*);
+typedef NTSTATUS (NTAPI *PFN_NtQueryVolumeInformationFile)(HANDLE, IOSTAT_NT*, PVOID_NT, ULONG_NT, ULONG_NT);
+typedef NTSTATUS (NTAPI *PFN_NtWriteFile)(HANDLE, HANDLE, PVOID_NT, PVOID_NT, IOSTAT_NT*, PVOID_NT, ULONG_NT, long long*, ULONG_NT*);
+typedef NTSTATUS (NTAPI *PFN_NtDeviceIoControlFile)(HANDLE, HANDLE, PVOID_NT, PVOID_NT, IOSTAT_NT*, ULONG_NT, PVOID_NT, ULONG_NT, PVOID_NT, ULONG_NT);
+typedef NTSTATUS (NTAPI *PFN_NtMapViewOfSection)(HANDLE, HANDLE, void**, ULONG_NT, ULONG_NT, long long*, ULONG_NT*, ULONG_NT, ULONG_NT, ULONG_NT);
+typedef NTSTATUS (NTAPI *PFN_NtUnmapViewOfSection)(HANDLE, void*);
+
+static DWORD real_NtCreateFile = 0;
+static DWORD real_NtOpenFile = 0;
+static DWORD real_NtClose = 0;
+static DWORD real_NtReadFile = 0;
+static DWORD real_NtQueryInformationFile = 0;
+static DWORD real_NtSetInformationFile = 0;
+static DWORD real_NtQueryAttributesFile = 0;
+static DWORD real_NtQueryFullAttributesFile = 0;
+static DWORD real_NtCreateSection = 0;
+static DWORD real_NtFlushBuffersFile = 0;
+static DWORD real_NtQueryVolumeInformationFile = 0;
+static DWORD real_NtWriteFile = 0;
+static DWORD real_NtDeviceIoControlFile = 0;
+static PFN_NtMapViewOfSection   pfn_NtMapViewOfSection = 0;
+static PFN_NtUnmapViewOfSection pfn_NtUnmapViewOfSection = 0;
 
 static PFN_CreateFileW   api_CreateFileW = 0;
 static PFN_ReadFile      api_ReadFile = 0;
@@ -90,11 +223,12 @@ LzSRes LzmaDecode(LZByte *dest, LzSizeT *destLen, const LZByte *src, LzSizeT *sr
 #define CREATE_ALWAYS 2
 #define FILE_ATTRIBUTE_NORMAL 0x80
 #define PAGE_READWRITE 0x04
+#define PAGE_EXECUTE_READWRITE 0x40
 #define INVALID_HANDLE_VALUE ((HANDLE)(long)-1)
 #define FAKE_BASE 0x7B000000u
 #define SEARCH_BASE 0x7C000000u
 #define MAX_FILES 2048
-#define MAX_HANDLES 16
+#define MAX_HANDLES 64
 #define GENERIC_READ 0x80000000
 #define OPEN_EXISTING 3
 #define FILE_SHARE_READ 1
@@ -108,6 +242,12 @@ LzSRes LzmaDecode(LZByte *dest, LzSizeT *destLen, const LZByte *src, LzSizeT *sr
 #define FILE_MAP_WRITE 0x0002
 #define FILE_MAP_READ  0x0004
 #define FILE_TYPE_DISK 0x0001
+#define FILE_DEVICE_DISK 7
+#define FS_DEVICE_INFO 4
+#define FS_SIZE_INFO 3
+#define FS_FULLSIZE_INFO 7
+#define FS_VOLUME_INFO 1
+#define FS_ATTRIBUTE_INFO 5
 
 typedef unsigned long size_t;
 void *memcpy(void *d, const void *s, size_t n){
@@ -118,6 +258,13 @@ void *memcpy(void *d, const void *s, size_t n){
 void *memset(void *d, int c, size_t n){
     unsigned char *dd=(unsigned char*)d;
     while(n--) *dd++=(unsigned char)c;
+    return d;
+}
+
+void *memmove(void *d, const void *s, size_t n){
+    BYTE *dd=(BYTE*)d; const BYTE *ss=(const BYTE*)s;
+    if(dd<ss){ for(size_t i=0;i<n;i++) dd[i]=ss[i]; }
+    else { for(size_t i=n;i>0;i--) dd[i-1]=ss[i-1]; }
     return d;
 }
 
@@ -193,10 +340,11 @@ static void compute_exeDir(void){
 }
 
 /* Full-path match: strip the exeDir prefix from `path`, compare the remainder
- * against the archive's relative name (case-insensitive). EVB model. */
-static int find_file_fullpath(LPCWSTR path){
+ * against the archive's relative name (case-insensitive). EVB model.
+ * Length-based: `path` need not be null-terminated (Nt detours pass the raw
+ * OBJECT_ATTRIBUTES buffer to stay off the tiny wine init stack). */
+static int find_file_fullpath_n(LPCWSTR path, DWORD plen){
     if(!path || !g_nfiles || !g_exeDirLen) return -1;
-    DWORD plen = 0; while(path[plen]) plen++;
     if(plen <= g_exeDirLen) return -1;
     if(wicmp_n(path, g_exeDir, g_exeDirLen)) return -1;   /* prefix mismatch */
     wchar_t c = path[g_exeDirLen];
@@ -210,23 +358,33 @@ static int find_file_fullpath(LPCWSTR path){
     return -1;
 }
 
-/* Match a probe path against the archive table:
+/* Match a probe path (length-based) against the archive table:
  * 1) full-path match (strip exeDir, compare relative path);
  * 2) basename fallback (case-insensitive) - keeps flat archives and paths
  *    outside exeDir working. */
-static int find_file(LPCWSTR path){
+static int find_file_n(LPCWSTR path, DWORD plen){
     if(!path || !g_nfiles) return -1;
-    int idx = find_file_fullpath(path);
+    int idx = find_file_fullpath_n(path, plen);
     if(idx >= 0) return idx;
     const wchar_t *base = path;
-    for(const wchar_t *p = path; *p; p++) if(*p=='\\' || *p=='/') base = p+1;
-    DWORD blen = 0; while(base[blen]) blen++;
+    DWORD blen = plen;   /* no separator => whole path is the basename */
+    for(DWORD i=0; i<plen; i++){
+        if(path[i]=='\\' || path[i]=='/'){ base = path+i+1; blen = plen-i-1; }
+    }
     for(int i=0; i<g_nfiles; i++){
         if(g_files[i].name_len != blen) continue;
         if(wicmp_n(base, g_files[i].name, blen)==0) return i;
     }
     return -1;
 }
+
+/* Null-terminated wrapper for IAT-hook callers. */
+static int find_file(LPCWSTR path){
+    if(!path) return -1;
+    DWORD plen = 0; while(path[plen]) plen++;
+    return find_file_n(path, plen);
+}
+static void nt_log_mpg(char api, const wchar_t *path, DWORD plen, ULONG_NT access, int idx);
 
 /* ---- fake handles ---- */
 typedef struct { int active; int fidx; unsigned long long pos; } VHSLOT;
@@ -440,19 +598,6 @@ static void log_cfw(int result, LPCWSTR path){
 }
 #endif
 
-/* True when the path ends in ".mpg" (case-insensitive). Media Foundation
- * opens movies by their real path, so these are materialised to disk. */
-static int path_is_mpg(LPCWSTR name){
-    if(!name) return 0;
-    DWORD n = 0; while(name[n]) n++;
-    if(n < 4 || name[n-4] != L'.') return 0;
-    wchar_t a=name[n-3], b=name[n-2], c=name[n-1];
-    if(a>='A'&&a<='Z') a=(wchar_t)(a+32);
-    if(b>='A'&&b<='Z') b=(wchar_t)(b+32);
-    if(c>='A'&&c<='Z') c=(wchar_t)(c+32);
-    return a=='m' && b=='p' && c=='g';
-}
-
 static HANDLE NTAPI hook_CreateFileW(LPCWSTR name, DWORD access, DWORD share, LPVOID sa,
                                      DWORD disp, DWORD flags, HANDLE tmpl){
     /* Only redirect read-only opens to the archive; write opens go to disk
@@ -519,23 +664,51 @@ static DWORD NTAPI hook_GetFileType(HANDLE h){
 static HANDLE NTAPI cfm_ram(HANDLE hFile, LPVOID sa, DWORD maxHi, DWORD maxLo, const void *name){
     DWORD v = (DWORD)(unsigned long)hFile;
     if(v < FAKE_BASE || v >= FAKE_BASE + MAX_HANDLES || name) return 0;
-    if(!api_CreateFileMappingW || !api_MapViewOfFile || !api_UnmapViewOfFile || !api_CloseHandle) return 0;
     VHSLOT *s = &g_vh[v - FAKE_BASE];
     if(!s || !s->active) return 0;
     ARCENT *f = &g_files[s->fidx];
     DWORD lo = maxLo ? maxLo : (DWORD)f->size;
     DWORD hi = maxHi ? maxHi : (DWORD)(((unsigned long long)f->size) >> 32);
-    HANDLE sec = api_CreateFileMappingW(INVALID_HANDLE_VALUE, sa, PAGE_READWRITE, hi, lo, 0);
-    if(!sec) return 0;
-    LPVOID p = api_MapViewOfFile(sec, FILE_MAP_WRITE | FILE_MAP_READ, 0, 0, 0);
-    if(p){
-        unsigned long long sz = (unsigned long long)f->size;
-        unsigned long long fill = sz < (unsigned long long)lo ? sz : lo;
-        if(fill) memcpy(p, f->data, (size_t)fill);
-        api_UnmapViewOfFile(p);
-        return sec;
+    unsigned long long map_sz = ((unsigned long long)hi << 32) | lo;
+    if(!map_sz) map_sz = f->size ? f->size : 1;
+    /* Prefer kernel32 CreateFileMapping when the host imported it (BGI path).
+     * t5.exe does not import it, so fall back to ntdll NtCreateSection
+     * (pagefile-backed, fileHandle=NULL) + map/fill/unmap. */
+    if(api_CreateFileMappingW && api_MapViewOfFile && api_UnmapViewOfFile){
+        HANDLE sec = api_CreateFileMappingW(INVALID_HANDLE_VALUE, sa, PAGE_READWRITE, hi, lo, 0);
+        if(sec){
+            LPVOID p = api_MapViewOfFile(sec, FILE_MAP_WRITE | FILE_MAP_READ, 0, 0, 0);
+            if(p){
+                unsigned long long fill = f->size < map_sz ? f->size : map_sz;
+                if(fill) memcpy(p, f->data, (size_t)fill);
+                api_UnmapViewOfFile(p);
+                return sec;
+            }
+            if(api_CloseHandle) api_CloseHandle(sec);
+        }
     }
-    api_CloseHandle(sec);
+    if(real_NtCreateSection && pfn_NtMapViewOfSection && pfn_NtUnmapViewOfSection){
+        HANDLE sec = 0;
+        long long maxsz __attribute__((aligned(8)));
+        maxsz = (long long)((map_sz + 0xFFF) & ~0xFFFull);
+        if(maxsz < 0x1000) maxsz = 0x1000;
+        NTSTATUS st = ((PFN_NtCreateSection)real_NtCreateSection)(
+            (PHANDLE_NT)&sec, 0x000F001F /*SECTION_ALL_ACCESS*/, 0, &maxsz,
+            PAGE_EXECUTE_READWRITE, SEC_COMMIT, 0);
+        if(st==0 && sec){
+            void *base = 0;
+            ULONG_NT viewsz = 0;
+            st = pfn_NtMapViewOfSection(sec, (HANDLE)(long)-1, &base, 0, 0, 0,
+                                        &viewsz, 2 /*ViewUnmap*/, 0, PAGE_READWRITE);
+            if(st==0 && base){
+                unsigned long long fill = f->size < map_sz ? f->size : map_sz;
+                if(fill) memcpy(base, f->data, (size_t)fill);
+                pfn_NtUnmapViewOfSection((HANDLE)(long)-1, base);
+                return sec;
+            }
+            if(real_NtClose) ((PFN_NtClose)real_NtClose)(sec);
+        }
+    }
     return 0;
 }
 
@@ -616,40 +789,19 @@ static BOOL NTAPI hook_SetFilePointerEx(HANDLE h, unsigned long long dist, unsig
     return 0;
 }
 
-/* Media Foundation opens the movie by its real path, bypassing the EXE's
- * CreateFileW hook. Materialise the archived .mpg at the probed path so the
- * player reads the Chinese copy instead of the Japanese one inside the .arc.
- * One-shot: a file already on disk is left alone. */
-static void materialize_mpg(LPCWSTR name){
-    if(!path_is_mpg(name) || !api_CreateFileW || !api_WriteFile || !api_CloseHandle) return;
-    int idx = find_file(name);
-    if(idx < 0) return;
-    HANDLE h = api_CreateFileW(name, GENERIC_WRITE, 0, 0, 1 /*CREATE_NEW*/, FILE_ATTRIBUTE_NORMAL, 0);
-    if(h == INVALID_HANDLE_VALUE || h == 0) return;   /* already on disk, or not writable */
-    ARCENT *f = &g_files[idx];
-    const unsigned char *p = f->data;
-    DWORD left = f->size;
-    int ok = 1;
-    while(left){
-        DWORD chunk = left > (1u<<20) ? (1u<<20) : left;
-        DWORD wr = 0;
-        if(!api_WriteFile(h, p, chunk, &wr, 0) || wr != chunk){ ok = 0; break; }
-        p += chunk; left -= chunk;
-    }
-    api_CloseHandle(h);
-    if(!ok && api_CloseHandle){
-        HANDLE d = api_CreateFileW(name, 0x10000 /*DELETE*/, 0, 0, 3 /*OPEN_EXISTING*/,
-                                   0x04000080 /*DELETE_ON_CLOSE|NORMAL*/, 0);
-        if(d != INVALID_HANDLE_VALUE && d != 0) api_CloseHandle(d);
-    }
-}
-
+/* Disk file wins. Archived file (including .mpg served by Nt hooks) must
+ * still look present, or the engine skips it and reads the Japanese copy
+ * inside the .arc. */
 static DWORD NTAPI hook_GetFileAttributesW(LPCWSTR name){
-    materialize_mpg(name);
     DWORD a = api_GetFileAttributesW ? api_GetFileAttributesW(name) : INVALID_FILE_ATTRIBUTES;
     /* A loose file on disk wins. Otherwise an archived file must look present,
      * or the engine skips it and reads the Japanese copy inside the .arc. */
-    if(a == INVALID_FILE_ATTRIBUTES && find_file(name) >= 0) a = FILE_ATTRIBUTE_NORMAL;
+    if(name){
+        DWORD n=0; while(name[n]) n++;
+        int idx = find_file_n(name, n);
+        nt_log_mpg('A', name, n, 0, idx);
+        if(a == INVALID_FILE_ATTRIBUTES && idx >= 0) a = FILE_ATTRIBUTE_NORMAL;
+    }
     return a;
 }
 
@@ -707,9 +859,9 @@ static BOOL NTAPI hook_FindClose(HANDLE h){
     return 0;
 }
 
-#ifdef ZBOX_DEBUG
-/* diag: write step number to zbox_prog.txt (overwritten each step) */
+/* diag: write step number to zbox_prog.txt (overwritten each step). Always-on for stack-overflow diagnosis. */
 static void write_prog(int step){
+#ifdef ZBOX_DEBUG
     if(!(api_CreateFileW && api_WriteFile && api_CloseHandle)) return;
     wchar_t path[] = { 'z','b','o','x','_','p','r','o','g','.','t','x','t',0 };
     HANDLE h = api_CreateFileW(path, GENERIC_WRITE, 0, 0, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, 0);
@@ -717,8 +869,12 @@ static void write_prog(int step){
     char b[8]; int n=0; b[n++]='0'+(step/10); b[n++]='0'+(step%10); b[n++]='\n';
     DWORD wr; api_WriteFile(h, b, (DWORD)n, &wr, 0);
     api_CloseHandle(h);
+#else
+    (void)step;
+#endif
 }
 
+#ifdef ZBOX_DEBUG
 static void write_marker(void){
     if(!(api_CreateFileW && api_WriteFile && api_CloseHandle)) return;
     wchar_t path[] = { 'z','b','o','x','_','t','l','s','_','m','a','r','k','e','r','.','t','x','t',0 };
@@ -731,6 +887,781 @@ static void write_marker(void){
     }
 }
 #endif
+
+/* ======================================================================
+ * Nt-layer inline hooks (EVB parity: full memory serving).
+ *
+ * The EXE's kernel32 IAT hooks above only cover the EXE's own calls.
+ * Media Foundation (mfplat) and other modules open movie files through
+ * the native API (ntdll NtCreateFile / NtReadFile / ...), bypassing the
+ * IAT. These inline hooks on ntdll catch every module process-wide and
+ * serve archived files straight from memory (zero disk residue), the
+ * same way EVB's virtual FS does.
+ *
+ * Hook engine: minimal 5-byte inline hook. ntdll syscall stubs begin
+ * with "mov eax, <ssn>" (B8 imm32, exactly 5 bytes), so a 5-byte E9 jmp
+ * overwrite is always instruction-aligned. We verify target[0]==0xB8 at
+ * runtime and skip the hook if the prologue is unexpected. The trampoline
+ * holds the copied first instruction plus a jmp back to target+5.
+ * ====================================================================== */
+
+
+#ifdef ZBOX_DEBUG
+static char g_ntlog[3000]; static int g_ntloglen = 0;
+static void ntlog(const char *s){
+    int n=0; while(s[n]) n++;
+    if(g_ntloglen + n < (int)sizeof(g_ntlog)-1){
+        for(int i=0;i<n;i++) g_ntlog[g_ntloglen+i]=s[i];
+        g_ntloglen += n;
+    }
+}
+static void ntlog_hex(const char *label, unsigned long v){
+    char b[80]; int i=0;
+    const char *t=label; while(*t && i<60) b[i++]=*t++;
+    b[i++]='='; b[i++]='0'; b[i++]='x';
+    char tmp[16]; int tn=0;
+    if(v==0) tmp[tn++]='0';
+    while(v){ int d=(int)(v&15); tmp[tn++]= d<10?('0'+d):('A'+d-10); v>>=4; }
+    while(tn && i<76) b[i++]=tmp[--tn];
+    b[i++]='\n'; b[i]=0;
+    ntlog(b);
+}
+static void ntlog_flush(void){
+    if(!(api_CreateFileW && api_WriteFile && api_CloseHandle)) return;
+    wchar_t path[] = { 'z','b','o','x','_','n','t','.','l','o','g',0 };
+    HANDLE h = api_CreateFileW(path, GENERIC_WRITE, 0, 0, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, 0);
+    if(h != INVALID_HANDLE_VALUE && h != 0){
+        DWORD wr; api_WriteFile(h, g_ntlog, (DWORD)g_ntloglen, &wr, 0);
+        api_CloseHandle(h);
+    }
+}
+#endif
+
+/* Locate ntdll.dll's base by walking the PEB loader data and testing each
+ * module's export table for NtCreateFile. Parsing LDR_DATA_TABLE_ENTRY names
+ * is fragile across Wine/Windows builds; the export scan is robust. */
+static DWORD export_addr(DWORD base, const char *fn);   /* fwd decl (defined below) */
+static DWORD ntdll_base(void){
+    DWORD peb;
+    __asm__ __volatile__("mov %%fs:0x30, %0" : "=r"(peb));
+#ifdef ZBOX_DEBUG
+    ntlog_hex("peb", peb);
+#endif
+    if(!peb) return 0;
+    DWORD ldr = *(DWORD*)(peb + 0x0C);            /* PEB.Ldr */
+#ifdef ZBOX_DEBUG
+    ntlog_hex("ldr", ldr);
+#endif
+    if(!ldr) return 0;
+    DWORD head = ldr + 0x0C;                      /* InLoadOrderModuleList */
+    DWORD entry = *(DWORD*)head;
+#ifdef ZBOX_DEBUG
+    ntlog_hex("head", head); ntlog_hex("entry0", entry);
+#endif
+    int guard = 0;
+    while(entry && entry != head && guard < 64){
+        DWORD base = *(DWORD*)(entry + 0x18);     /* DllBase */
+#ifdef ZBOX_DEBUG
+        { char b[40]; int k=0; const char *t="entry base"; while(*t){b[k++]=*t++;} b[k]=0; ntlog(b); ntlog_hex("  ", 0); ntlog_hex("base", base); }
+        DWORD ea = base ? export_addr(base, "NtCreateFile") : 0;
+        ntlog_hex("  NtCreateFile@", ea);
+        if(ea) return base;
+#else
+        if(base && export_addr(base, "NtCreateFile")) return base;
+#endif
+        entry = *(DWORD*)entry;                   /* Flink */
+        guard++;
+    }
+#ifdef ZBOX_DEBUG
+    ntlog("WALK_DONE_NOT_FOUND\n");
+#endif
+    return 0;
+}
+
+/* Resolve an exported function's address in a loaded PE module. */
+static DWORD export_addr(DWORD base, const char *fn){
+    if(!base) return 0;
+    IMAGE_DOS_HEADER *dos = (IMAGE_DOS_HEADER*)base;
+    if(dos->e_magic != 0x5A4D) return 0;
+    BYTE *pe = (BYTE*)base + dos->e_lfanew;
+    if(pe[0]!='P'||pe[1]!='E') return 0;
+    BYTE *opt = pe + 4 + sizeof(IMAGE_FILE_HEADER);
+    WORD magic = *(WORD*)opt;
+    DWORD ddOff = (magic==0x10B) ? 96 : (magic==0x20B) ? 112 : 0;
+    if(!ddOff) return 0;
+    IMAGE_DATA_DIRECTORY *dd = (IMAGE_DATA_DIRECTORY*)(opt + ddOff);
+    if(!dd[0].va) return 0;
+    IMAGE_EXPORT_DIRECTORY *exp = (IMAGE_EXPORT_DIRECTORY*)(base + dd[0].va);
+    DWORD *funcs = (DWORD*)(base + exp->AddressOfFunctions);
+    DWORD *names = (DWORD*)(base + exp->AddressOfNames);
+    WORD  *ords  = (WORD*)(base + exp->AddressOfNameOrdinals);
+    for(DWORD i=0; i<exp->NumberOfNames; i++){
+        if(stricmp_a((const char*)(base + names[i]), fn)==0)
+            return base + funcs[ords[i]];
+    }
+    return 0;
+}
+
+/* Forward decls: diag helpers are defined after the Nt detours, but install_hook
+ * (defined earlier) also logs through them. */
+static void diag_str(const char *s, int n);
+static void diag_hex(const char *tag, unsigned long v);
+static void diag_sp(const char *tag);
+static void diag_esp(const char *tag);
+static void nt_log_mpg(char api, const wchar_t *path, DWORD plen, ULONG_NT access, int idx);
+
+/* Install a 5-byte inline hook: target -> detour. *orig gets the trampoline.
+ * Returns 1 on success, 0 if skipped (unexpected prologue / no alloc). */
+static int install_hook(DWORD target, DWORD detour, DWORD *orig){
+    diag_str("a", 1);   /* DIAG: install_hook entry */
+    if(!target || !detour || !orig) return 0;
+    if(((BYTE*)target)[0] != 0xB8) return 0;      /* not "mov eax,imm32"; skip */
+    diag_str("b", 1);   /* DIAG: prologue ok */
+    PFN_VirtualAlloc pVA = (PFN_VirtualAlloc)resolve_from_iat(g_exeBase, "KERNEL32.dll", "VirtualAlloc");
+    if(!pVA) return 0;
+    diag_str("c", 1);   /* DIAG: VirtualAlloc resolved */
+    BYTE *tramp = (BYTE*)pVA(0, 64, 0x3000 /*MEM_COMMIT|MEM_RESERVE*/, 0x40 /*RWX*/);
+    if(!tramp) return 0;
+    diag_str("d", 1);   /* DIAG: trampoline allocated */
+    memcpy(tramp, (void*)target, 5);              /* copy "mov eax,imm32" */
+    tramp[5] = 0xE9;                              /* jmp back to target+5 */
+    *(DWORD*)(tramp+6) = (target + 5) - ((DWORD)tramp + 10);
+    diag_str("e", 1);   /* DIAG: trampoline built */
+    diag_hex("VP", (unsigned long)(unsigned int)(size_t)api_VirtualProtect);
+    diag_hex("TGT", (unsigned long)(unsigned int)(size_t)target);
+    diag_sp("spE");
+    /* PAGE_EXECUTE_READWRITE: NtCreateFile and NtProtectVirtualMemory live on
+     * the same 4KB page in wine ntdll. PAGE_READWRITE strips execute, so the
+     * syscall stub currently running on that page becomes NX and wine aborts
+     * (misreported as stack overflow on the wow64 unix stack). */
+    {
+        DWORD oldp=0;
+        if(api_VirtualProtect)
+            api_VirtualProtect((LPVOID)target, 5, PAGE_EXECUTE_READWRITE, &oldp);
+        diag_sp("spF");
+        diag_str("f", 1);   /* DIAG: target unprotected */
+        ((BYTE*)target)[0] = 0xE9;
+        *(DWORD*)((BYTE*)target+1) = detour - (target + 5);
+        if(api_VirtualProtect)
+            api_VirtualProtect((LPVOID)target, 5, oldp ? oldp : PAGE_EXECUTE_READWRITE, &oldp);
+    }
+    diag_str("g", 1);   /* DIAG: hook written, protected */
+    PFN_FlushInstructionCache pFIC = (PFN_FlushInstructionCache)resolve_from_iat(g_exeBase, "KERNEL32.dll", "FlushInstructionCache");
+    if(pFIC) pFIC(0, (LPVOID)target, 5);
+    diag_str("h", 1);   /* DIAG: flushed */
+    *orig = (DWORD)tramp;
+    diag_str("i", 1);   /* DIAG: install_hook done */
+    return 1;
+}
+
+/* Reference the wide path inside OBJECT_ATTRIBUTES (no copy), stripping the
+ * "\??\" prefix. Returns pointer+length into the caller's buffer. Stack-free:
+ * the Nt detours run on wine's tiny process-init stack, so they must not copy
+ * the path into a local buffer. */
+static int nt_path_ref(OBJATTR_NT *oa, const wchar_t **out, DWORD *outlen){
+    if(!oa || !oa->ObjectName || !oa->ObjectName->Buffer) return 0;
+    DWORD len = oa->ObjectName->Length;           /* bytes */
+    DWORD wlen = len / 2;
+    if(wlen == 0) return 0;
+    const wchar_t *p = oa->ObjectName->Buffer;
+    DWORD n = wlen;
+    if(wlen >= 4 && p[0]==L'\\' && p[1]==L'?' && p[2]==L'?' && p[3]==L'\\'){
+        p += 4; n = wlen - 4;
+    }
+    while(n > 0 && p[n-1] == 0) n--;              /* Length sometimes includes NUL */
+    if(n == 0) return 0;
+    *out = p; *outlen = n;
+    return 1;
+}
+
+/* Write-only / delete-only opens stay on disk. Any access that can also
+ * read (typical mfplat movie open is GENERIC_READ|GENERIC_WRITE) is faked. */
+static int nt_is_write(ULONG_NT access){
+    int wr = (access & (GENERIC_WRITE | FILE_WRITE_DATA | FILE_APPEND_DATA | DELETE_ACCESS)) != 0;
+    int rd = (access & (GENERIC_READ | FILE_READ_DATA | FILE_READ_ATTRIBUTES)) != 0;
+    return wr && !rd;
+}
+
+/* Allocate a fake-handle slot for archive file idx. Returns the handle or 0. */
+static HANDLE nt_fake_open(int idx){
+    for(int i=0; i<MAX_HANDLES; i++) if(!g_vh[i].active){
+        g_vh[i].active = 1; g_vh[i].fidx = idx; g_vh[i].pos = 0;
+        return (HANDLE)(unsigned long)(FAKE_BASE + (unsigned)i);
+    }
+    return 0;
+}
+/* ---- Nt detours: fake handles served from the in-memory archive ---- */
+
+/* Recursion-depth guard (diagnostic). If a detour re-enters itself past the
+ * limit, it returns an error instead of calling the real function, and records
+ * which function blew up. This distinguishes a recursion loop from plain stack
+ * erosion. */
+#define NT_DEPTH_LIMIT 8
+static int g_ntDepth = 0;
+static int g_ntOverflow = 0;   /* bit i set => hook i hit the depth limit */
+static int nt_enter(int id){
+    if(g_ntDepth >= NT_DEPTH_LIMIT){ g_ntOverflow |= (1 << id); return 0; }
+    g_ntDepth++;
+    return 1;
+}
+static void nt_leave(void){ if(g_ntDepth > 0) g_ntDepth--; }
+
+/* Diagnostic channel that does NOT go through CreateFileW (NtWriteFile is not
+ * hooked). The handle is opened in the TLS callback BEFORE install_nt_hooks(),
+ * so it is safe to use from inside the Nt detours. Used to tell whether a detour
+ * is actually entered and to trace recursion depth. */
+static HANDLE g_diagH = 0;
+static void diag_str(const char *s, int n){
+    if(g_diagH && g_diagH != INVALID_HANDLE_VALUE && api_WriteFile){
+        DWORD wr; api_WriteFile(g_diagH, s, (DWORD)n, &wr, 0);
+    }
+}
+static void diag_hex(const char *tag, unsigned long v){
+    char b[24]; int n=0; const char *hex="0123456789ABCDEF";
+    while(tag[n]) { b[n]=tag[n]; n++; }
+    b[n++]='=';
+    for(int i=7;i>=0;i--){ b[n++]=hex[(v>>(i*4))&0xF]; }
+    b[n++]='\n';
+    diag_str(b, n);
+}
+
+/* Stack-pointer probe: address of a local == current approximate stack top. */
+static void diag_sp(const char *tag){
+    volatile char sp_probe;
+    diag_hex(tag, (unsigned long)(unsigned int)(size_t)&sp_probe);
+}
+
+/* Read real ESP + TEB StackBase/StackLimit (fs:[4]/fs:[8]) to resolve which
+ * stack the TLS callback actually runs on. */
+static void diag_esp(const char *tag){
+    unsigned long esp=0, sb=0, sl=0;
+    __asm__ volatile ("mov %%esp, %0" : "=r"(esp));
+    __asm__ volatile ("mov %%fs:4, %0" : "=r"(sb));
+    __asm__ volatile ("mov %%fs:8, %0" : "=r"(sl));
+    diag_hex(tag, esp);
+    diag_hex("SB", sb);
+    diag_hex("SL", sl);
+}
+
+/* 1=.mpg  2=.mpeg  3=basename contains mvop. Log even on write-only opens. */
+static int path_looks_mpg(const wchar_t *p, DWORD n){
+    if(!p || n==0) return 0;
+    if(n>=4){
+        wchar_t a=p[n-4], b=p[n-3], c=p[n-2], d=p[n-1];
+        if(a==L'.' && ((b|32)==L'm') && ((c|32)==L'p') && ((d|32)==L'g')) return 1;
+    }
+    if(n>=5){
+        wchar_t a=p[n-5], b=p[n-4], c=p[n-3], d=p[n-2], e=p[n-1];
+        if(a==L'.' && ((b|32)==L'm') && ((c|32)==L'p') && ((d|32)==L'e') && ((e|32)==L'g')) return 2;
+    }
+    for(DWORD i=0; i+3<n; i++){
+        wchar_t a=p[i]|32, b=p[i+1]|32, c=p[i+2]|32, d=p[i+3]|32;
+        if(a==L'm' && b==L'v' && c==L'o' && d==L'p') return 3;
+    }
+    return 0;
+}
+static void nt_log_mpg(char api, const wchar_t *path, DWORD plen, ULONG_NT access, int idx){
+    int k = path_looks_mpg(path, plen);
+    if(!k) return;
+    char t[2]; t[0]=api; t[1]='M';
+    diag_str(t, 2);
+    diag_hex("mpgA", (unsigned long)access);
+    diag_hex("mpgI", (unsigned long)(unsigned int)idx);
+    diag_hex("mpgL", (unsigned long)plen);
+    diag_hex("mpgK", (unsigned long)(unsigned int)k);
+}
+
+static int g_sfxN = 0;   /* sample first few CreateFile path suffixes */
+static NTSTATUS NTAPI hook_NtCreateFile(PHANDLE_NT out, ULONG_NT access, OBJATTR_NT *oa,
+        IOSTAT_NT *iosb, long long *allocSize, ULONG_NT attrs, ULONG_NT share,
+        ULONG_NT disp, ULONG_NT opts, PVOID_NT ea, ULONG_NT eaLen){
+    diag_str("C", 1);   /* DIAG: hook_NtCreateFile entered */
+    if(!nt_enter(0)) return STATUS_ACCESS_DENIED;
+    const wchar_t *path; DWORD plen;
+    NTSTATUS rc;
+    if(nt_path_ref(oa, &path, &plen)){
+        int idx = find_file_n(path, plen);
+        nt_log_mpg('C', path, plen, access, idx);
+        if(g_sfxN < 12){
+            unsigned long sfx = 0;
+            DWORD k = plen > 4 ? 4 : plen;
+            for(DWORD i=0;i<k;i++) sfx = (sfx<<8) | (unsigned char)(path[plen-k+i] & 0xFF);
+            diag_hex("sfx", sfx);
+            diag_hex("sL", (unsigned long)plen);
+            g_sfxN++;
+        }
+        if(!nt_is_write(access) && idx >= 0){
+            HANDLE h = nt_fake_open(idx);
+            if(h){
+                if(out) *out = h;
+                if(iosb){ iosb->Status = STATUS_SUCCESS; iosb->Information = 0; }
+                nt_leave(); return STATUS_SUCCESS;
+            }
+        }
+    }
+    rc = ((PFN_NtCreateFile)real_NtCreateFile)(out, access, oa, iosb, allocSize,
+                                               attrs, share, disp, opts, ea, eaLen);
+    nt_leave(); return rc;
+}
+
+static NTSTATUS NTAPI hook_NtOpenFile(PHANDLE_NT out, ULONG_NT access, OBJATTR_NT *oa,
+        IOSTAT_NT *iosb, ULONG_NT share, ULONG_NT opts){
+    diag_str("O", 1);   /* DIAG: hook_NtOpenFile entered */
+    if(!nt_enter(1)) return STATUS_ACCESS_DENIED;
+    const wchar_t *path; DWORD plen;
+    NTSTATUS rc;
+    if(nt_path_ref(oa, &path, &plen)){
+        int idx = find_file_n(path, plen);
+        nt_log_mpg('O', path, plen, access, idx);
+        if(!nt_is_write(access) && idx >= 0){
+            HANDLE h = nt_fake_open(idx);
+            if(h){
+                if(out) *out = h;
+                if(iosb){ iosb->Status = STATUS_SUCCESS; iosb->Information = 0; }
+                nt_leave(); return STATUS_SUCCESS;
+            }
+        }
+    }
+    rc = ((PFN_NtOpenFile)real_NtOpenFile)(out, access, oa, iosb, share, opts);
+    nt_leave(); return rc;
+}
+
+static NTSTATUS NTAPI hook_NtClose(HANDLE h){
+    if(!nt_enter(2)) return STATUS_ACCESS_DENIED;
+    VHSLOT *s = vh_slot(h);
+    NTSTATUS rc;
+    if(s){ s->active = 0; nt_leave(); return STATUS_SUCCESS; }
+    rc = ((PFN_NtClose)real_NtClose)(h);
+    nt_leave(); return rc;
+}
+
+static NTSTATUS NTAPI hook_NtReadFile(HANDLE h, HANDLE ev, PVOID_NT apc, PVOID_NT apcCtx,
+        IOSTAT_NT *iosb, PVOID_NT buf, ULONG_NT len, long long *byteOffset, ULONG_NT *key){
+    (void)ev;(void)apc;(void)apcCtx;(void)key;
+    if(!nt_enter(3)) return STATUS_ACCESS_DENIED;
+    VHSLOT *s = vh_slot(h);
+    if(s){
+        ARCENT *f = &g_files[s->fidx];
+        unsigned long long pos = s->pos;
+        if(byteOffset) pos = (unsigned long long)(*byteOffset);   /* positional read */
+        unsigned long long left = (pos < f->size) ? (f->size - pos) : 0;
+        unsigned long long take = (left < len) ? left : len;
+        if(take && buf) memcpy(buf, f->data + pos, (size_t)take);
+        if(!byteOffset) s->pos = pos + take;                      /* sequential read advances */
+        if(iosb){ iosb->Status = STATUS_SUCCESS; iosb->Information = (ULONG_PTR_NT)take; }
+        nt_leave(); return STATUS_SUCCESS;
+    }
+    { NTSTATUS rc = ((PFN_NtReadFile)real_NtReadFile)(h, ev, apc, apcCtx, iosb, buf, len, byteOffset, key);
+      nt_leave(); return rc; }
+}
+
+static NTSTATUS NTAPI hook_NtQueryInformationFile(HANDLE h, IOSTAT_NT *iosb, PVOID_NT info,
+        ULONG_NT len, ULONG_NT cls){
+    if(!nt_enter(4)) return STATUS_ACCESS_DENIED;
+    VHSLOT *s = vh_slot(h);
+    if(s){
+        ARCENT *f = &g_files[s->fidx];
+        unsigned long long sz = f->size;
+        diag_hex("qic", (unsigned long)cls);
+        diag_hex("qil", (unsigned long)len);
+        switch(cls){
+        case FIC_STANDARD: {
+            if(len < sizeof(FILESTDINFO_NT)){ nt_leave(); return STATUS_INFO_LENGTH_MISMATCH; }
+            FILESTDINFO_NT *si = (FILESTDINFO_NT*)info;
+            memset(si, 0, sizeof(*si));
+            si->AllocationSize = sz; si->EndOfFile = sz;
+            si->NumberOfLinks = 1; si->DeletePending = 0; si->Directory = 0;
+            if(iosb){ iosb->Status = STATUS_SUCCESS; iosb->Information = sizeof(FILESTDINFO_NT); }
+            nt_leave(); return STATUS_SUCCESS;
+        }
+        case FIC_POSITION: {
+            if(len < sizeof(FILEPOSINFO_NT)){ nt_leave(); return STATUS_INFO_LENGTH_MISMATCH; }
+            FILEPOSINFO_NT *pi = (FILEPOSINFO_NT*)info;
+            pi->CurrentByteOffset = (long long)s->pos;
+            if(iosb){ iosb->Status = STATUS_SUCCESS; iosb->Information = sizeof(FILEPOSINFO_NT); }
+            nt_leave(); return STATUS_SUCCESS;
+        }
+        case FIC_ALLOCATION: {
+            if(len < sizeof(FILEALLOCINFO_NT)){ nt_leave(); return STATUS_INFO_LENGTH_MISMATCH; }
+            FILEALLOCINFO_NT *ai = (FILEALLOCINFO_NT*)info;
+            ai->AllocationSize = sz;
+            if(iosb){ iosb->Status = STATUS_SUCCESS; iosb->Information = sizeof(FILEALLOCINFO_NT); }
+            nt_leave(); return STATUS_SUCCESS;
+        }
+        case FIC_EOF:
+        case FIC_VALIDLENGTH: {
+            if(len < sizeof(FILEEOFINFO_NT)){ nt_leave(); return STATUS_INFO_LENGTH_MISMATCH; }
+            FILEEOFINFO_NT *ei = (FILEEOFINFO_NT*)info;
+            ei->EndOfFile = sz;
+            if(iosb){ iosb->Status = STATUS_SUCCESS; iosb->Information = sizeof(FILEEOFINFO_NT); }
+            nt_leave(); return STATUS_SUCCESS;
+        }
+        case FIC_NETWORKOPEN: {
+            if(len < sizeof(FILENETOPEN_NT)){ nt_leave(); return STATUS_INFO_LENGTH_MISMATCH; }
+            FILENETOPEN_NT *ni = (FILENETOPEN_NT*)info;
+            memset(ni, 0, sizeof(*ni));
+            ni->AllocationSize = sz; ni->EndOfFile = sz;
+            ni->FileAttributes = FILE_ATTRIBUTE_NORMAL;
+            if(iosb){ iosb->Status = STATUS_SUCCESS; iosb->Information = sizeof(FILENETOPEN_NT); }
+            nt_leave(); return STATUS_SUCCESS;
+        }
+        case FIC_BASIC: {
+            if(len < sizeof(FILEBASIC_NT)){ nt_leave(); return STATUS_INFO_LENGTH_MISMATCH; }
+            FILEBASIC_NT *bi = (FILEBASIC_NT*)info;
+            memset(bi, 0, sizeof(*bi));
+            bi->FileAttributes = FILE_ATTRIBUTE_NORMAL;
+            if(iosb){ iosb->Status = STATUS_SUCCESS; iosb->Information = sizeof(FILEBASIC_NT); }
+            nt_leave(); return STATUS_SUCCESS;
+        }
+        case FIC_INTERNAL: {
+            if(len < sizeof(FILEINTERNAL_NT)){ nt_leave(); return STATUS_INFO_LENGTH_MISMATCH; }
+            FILEINTERNAL_NT *ii = (FILEINTERNAL_NT*)info;
+            ii->IndexNumber = (long long)(0x7B000000ull + (unsigned)s->fidx);
+            if(iosb){ iosb->Status = STATUS_SUCCESS; iosb->Information = sizeof(FILEINTERNAL_NT); }
+            nt_leave(); return STATUS_SUCCESS;
+        }
+        case FIC_EA: {
+            if(len < sizeof(FILEEAINFO_NT)){ nt_leave(); return STATUS_INFO_LENGTH_MISMATCH; }
+            ((FILEEAINFO_NT*)info)->EaSize = 0;
+            if(iosb){ iosb->Status = STATUS_SUCCESS; iosb->Information = sizeof(FILEEAINFO_NT); }
+            nt_leave(); return STATUS_SUCCESS;
+        }
+        case FIC_ACCESS: {
+            if(len < sizeof(FILEACCESS_NT)){ nt_leave(); return STATUS_INFO_LENGTH_MISMATCH; }
+            ((FILEACCESS_NT*)info)->AccessFlags = GENERIC_READ | FILE_READ_DATA | FILE_READ_ATTRIBUTES;
+            if(iosb){ iosb->Status = STATUS_SUCCESS; iosb->Information = sizeof(FILEACCESS_NT); }
+            nt_leave(); return STATUS_SUCCESS;
+        }
+        case FIC_MODE: {
+            if(len < sizeof(FILEMODE_NT)){ nt_leave(); return STATUS_INFO_LENGTH_MISMATCH; }
+            ((FILEMODE_NT*)info)->Mode = 0;
+            if(iosb){ iosb->Status = STATUS_SUCCESS; iosb->Information = sizeof(FILEMODE_NT); }
+            nt_leave(); return STATUS_SUCCESS;
+        }
+        case FIC_ALIGNMENT: {
+            if(len < sizeof(FILEALIGN_NT)){ nt_leave(); return STATUS_INFO_LENGTH_MISMATCH; }
+            ((FILEALIGN_NT*)info)->AlignmentRequirement = 0; /* byte aligned */
+            if(iosb){ iosb->Status = STATUS_SUCCESS; iosb->Information = sizeof(FILEALIGN_NT); }
+            nt_leave(); return STATUS_SUCCESS;
+        }
+        case FIC_NAME: {
+            ARCENT *fn = f;
+            DWORD need = 4 + fn->name_len * 2;
+            if(len < 4){ nt_leave(); return STATUS_INFO_LENGTH_MISMATCH; }
+            FILENAMEINFO_NT *ni = (FILENAMEINFO_NT*)info;
+            ni->FileNameLength = fn->name_len * 2;
+            DWORD copy = fn->name_len;
+            if(4 + copy*2 > len) copy = (len - 4) / 2;
+            if(copy) memcpy(ni->FileName, fn->name, copy * 2);
+            if(iosb){ iosb->Status = STATUS_SUCCESS; iosb->Information = 4 + copy*2; }
+            nt_leave(); return STATUS_SUCCESS;
+        }
+        case FIC_ALL: {
+            /* FILE_ALL_INFORMATION: Basic+Standard+Internal+Ea+Access+Position+Mode+Alignment+Name */
+            DWORD name_bytes = f->name_len * 2;
+            DWORD need = (DWORD)sizeof(FILEALLINFO_NT) + name_bytes;
+            if(len < sizeof(FILEALLINFO_NT)){ nt_leave(); return STATUS_INFO_LENGTH_MISMATCH; }
+            FILEALLINFO_NT *ai = (FILEALLINFO_NT*)info;
+            memset(ai, 0, sizeof(*ai));
+            ai->Basic.FileAttributes = FILE_ATTRIBUTE_NORMAL;
+            ai->Standard.AllocationSize = sz;
+            ai->Standard.EndOfFile = sz;
+            ai->Standard.NumberOfLinks = 1;
+            ai->IndexNumber = (long long)(0x7B000000ull + (unsigned)s->fidx);
+            ai->EaSize = 0;
+            ai->AccessFlags = GENERIC_READ | FILE_READ_DATA | FILE_READ_ATTRIBUTES;
+            ai->CurrentByteOffset = (long long)s->pos;
+            ai->Mode = 0;
+            ai->AlignmentRequirement = 0;
+            ai->FileNameLength = name_bytes;
+            DWORD room = len - (DWORD)sizeof(FILEALLINFO_NT);
+            DWORD copy = name_bytes < room ? name_bytes : room;
+            if(copy) memcpy((BYTE*)ai + sizeof(FILEALLINFO_NT), f->name, copy);
+            if(iosb){ iosb->Status = STATUS_SUCCESS; iosb->Information = (ULONG_PTR_NT)(sizeof(FILEALLINFO_NT) + copy); }
+            nt_leave(); return STATUS_SUCCESS;
+        }
+        default:
+            diag_hex("qix", (unsigned long)cls);
+            nt_leave(); return STATUS_INVALID_INFO_CLASS;
+        }
+    }
+    { NTSTATUS rc = ((PFN_NtQueryInformationFile)real_NtQueryInformationFile)(h, iosb, info, len, cls);
+      nt_leave(); return rc; }
+}
+
+static NTSTATUS NTAPI hook_NtSetInformationFile(HANDLE h, IOSTAT_NT *iosb, PVOID_NT info,
+        ULONG_NT len, ULONG_NT cls){
+    if(!nt_enter(5)) return STATUS_ACCESS_DENIED;
+    VHSLOT *s = vh_slot(h);
+    if(s){
+        if(cls == FIC_POSITION && len >= sizeof(FILEPOSINFO_NT)){
+            FILEPOSINFO_NT *pi = (FILEPOSINFO_NT*)info;
+            s->pos = (unsigned long long)pi->CurrentByteOffset;
+            if(iosb){ iosb->Status = STATUS_SUCCESS; iosb->Information = 0; }
+            nt_leave(); return STATUS_SUCCESS;
+        }
+        /* mfplat also sets EOF / valid-data-length / disposition on the movie
+         * handle. Read-only VFS: accept as no-op so the player does not abort. */
+        if(cls == FIC_EOF || cls == FIC_VALIDLENGTH || cls == FIC_ALLOCATION || cls == 13 /*Disposition*/){
+            if(iosb){ iosb->Status = STATUS_SUCCESS; iosb->Information = 0; }
+            nt_leave(); return STATUS_SUCCESS;
+        }
+        diag_hex("sic", (unsigned long)cls);
+        nt_leave(); return STATUS_SUCCESS;
+    }
+    { NTSTATUS rc = ((PFN_NtSetInformationFile)real_NtSetInformationFile)(h, iosb, info, len, cls);
+      nt_leave(); return rc; }
+}
+
+static NTSTATUS NTAPI hook_NtQueryAttributesFile(OBJATTR_NT *oa, FILEBASIC_NT *info){
+    diag_str("Q", 1);   /* DIAG: hook_NtQueryAttributesFile entered */
+    if(!nt_enter(6)) return STATUS_ACCESS_DENIED;
+    const wchar_t *path; DWORD plen;
+    if(nt_path_ref(oa, &path, &plen)){
+        int idx = find_file_n(path, plen);
+        nt_log_mpg('Q', path, plen, 0, idx);
+        if(idx >= 0){
+            if(info){
+                info->CreationTime=info->LastAccessTime=info->LastWriteTime=info->ChangeTime=0;
+                info->FileAttributes = FILE_ATTRIBUTE_NORMAL;
+            }
+            nt_leave(); return STATUS_SUCCESS;
+        }
+    }
+    { NTSTATUS rc = ((PFN_NtQueryAttributesFile)real_NtQueryAttributesFile)(oa, info);
+      nt_leave(); return rc; }
+}
+
+static NTSTATUS NTAPI hook_NtQueryFullAttributesFile(OBJATTR_NT *oa, FILENETOPEN_NT *info){
+    diag_str("F", 1);   /* DIAG: hook_NtQueryFullAttributesFile entered */
+    if(!nt_enter(7)) return STATUS_ACCESS_DENIED;
+    const wchar_t *path; DWORD plen;
+    if(nt_path_ref(oa, &path, &plen)){
+        int idx = find_file_n(path, plen);
+        nt_log_mpg('F', path, plen, 0, idx);
+        if(idx >= 0){
+            ARCENT *f = &g_files[idx];
+            if(info){
+                info->CreationTime=info->LastAccessTime=info->LastWriteTime=info->ChangeTime=0;
+                info->AllocationSize = f->size; info->EndOfFile = f->size;
+                info->FileAttributes = FILE_ATTRIBUTE_NORMAL;
+            }
+            nt_leave(); return STATUS_SUCCESS;
+        }
+    }
+    { NTSTATUS rc = ((PFN_NtQueryFullAttributesFile)real_NtQueryFullAttributesFile)(oa, info);
+      nt_leave(); return rc; }
+}
+
+/* mmap route: a fake file handle passed to NtCreateSection is served with a
+ * pagefile-backed section pre-filled from the archive (zero disk I/O), the
+ * same as the CreateFileMappingW hook. The returned section is real, so
+ * NtMapViewOfSection needs no hook. */
+static NTSTATUS NTAPI hook_NtCreateSection(PHANDLE_NT out, ULONG_NT access, OBJATTR_NT *oa,
+        long long *maxSize, ULONG_NT prot, ULONG_NT flags, HANDLE fileHandle){
+    (void)oa;
+    if(!nt_enter(8)) return STATUS_ACCESS_DENIED;
+    VHSLOT *s = vh_slot(fileHandle);
+    if(s){
+        DWORD hi = 0, lo = 0;
+        if(maxSize){
+            unsigned long long sz = (unsigned long long)(*maxSize);
+            lo = (DWORD)sz; hi = (DWORD)(sz >> 32);
+        }
+        HANDLE sec = cfm_ram(fileHandle, 0, hi, lo, 0);
+        if(sec){
+            if(out) *out = sec;
+            nt_leave(); return STATUS_SUCCESS;
+        }
+    }
+    { NTSTATUS rc = ((PFN_NtCreateSection)real_NtCreateSection)(out, access, oa, maxSize, prot, flags, fileHandle);
+      nt_leave(); return rc; }
+}
+
+static NTSTATUS NTAPI hook_NtFlushBuffersFile(HANDLE h, IOSTAT_NT *iosb){
+    if(!nt_enter(9)) return STATUS_ACCESS_DENIED;
+    VHSLOT *s = vh_slot(h);
+    if(s){
+        if(iosb){ iosb->Status = STATUS_SUCCESS; iosb->Information = 0; }
+        nt_leave(); return STATUS_SUCCESS;
+    }
+    { NTSTATUS rc = ((PFN_NtFlushBuffersFile)real_NtFlushBuffersFile)(h, iosb);
+      nt_leave(); return rc; }
+}
+
+/* GetFileType() is NtQueryVolumeInformationFile(FileFsDeviceInformation).
+ * mfplat does this on the movie handle; without FILE_DEVICE_DISK it rejects
+ * the stream and the engine falls back to the Japanese .arc copy. */
+static NTSTATUS NTAPI hook_NtQueryVolumeInformationFile(HANDLE h, IOSTAT_NT *iosb,
+        PVOID_NT info, ULONG_NT len, ULONG_NT cls){
+    if(!nt_enter(10)) return STATUS_ACCESS_DENIED;
+    VHSLOT *s = vh_slot(h);
+    if(s){
+        diag_hex("vol", (unsigned long)cls);
+        diag_hex("volL", (unsigned long)len);
+        if(cls == FS_DEVICE_INFO){
+            if(len < sizeof(FILEFSDEVICE_NT)){ nt_leave(); return STATUS_INFO_LENGTH_MISMATCH; }
+            FILEFSDEVICE_NT *d = (FILEFSDEVICE_NT*)info;
+            d->DeviceType = FILE_DEVICE_DISK;
+            d->Characteristics = 0;
+            if(iosb){ iosb->Status = STATUS_SUCCESS; iosb->Information = sizeof(FILEFSDEVICE_NT); }
+            nt_leave(); return STATUS_SUCCESS;
+        }
+        if(cls == FS_SIZE_INFO){
+            if(len < sizeof(FILEFSSIZE_NT)){ nt_leave(); return STATUS_INFO_LENGTH_MISMATCH; }
+            FILEFSSIZE_NT *d = (FILEFSSIZE_NT*)info;
+            memset(d, 0, sizeof(*d));
+            d->TotalAllocationUnits = 1;
+            d->AvailableAllocationUnits = 0;
+            d->SectorsPerAllocationUnit = 1;
+            d->BytesPerSector = 512;
+            if(iosb){ iosb->Status = STATUS_SUCCESS; iosb->Information = sizeof(FILEFSSIZE_NT); }
+            nt_leave(); return STATUS_SUCCESS;
+        }
+        if(cls == FS_FULLSIZE_INFO){
+            if(len < sizeof(FILEFSFULLSIZE_NT)){ nt_leave(); return STATUS_INFO_LENGTH_MISMATCH; }
+            FILEFSFULLSIZE_NT *d = (FILEFSFULLSIZE_NT*)info;
+            memset(d, 0, sizeof(*d));
+            d->TotalAllocationUnits = 1;
+            d->SectorsPerAllocationUnit = 1;
+            d->BytesPerSector = 512;
+            if(iosb){ iosb->Status = STATUS_SUCCESS; iosb->Information = sizeof(FILEFSFULLSIZE_NT); }
+            nt_leave(); return STATUS_SUCCESS;
+        }
+        if(cls == FS_VOLUME_INFO){
+            if(len < sizeof(FILEFSVOL_NT)){ nt_leave(); return STATUS_INFO_LENGTH_MISMATCH; }
+            FILEFSVOL_NT *d = (FILEFSVOL_NT*)info;
+            memset(d, 0, sizeof(*d));
+            d->VolumeSerialNumber = 0x7B000001;
+            d->VolumeLabelLength = 0;
+            d->SupportsObjects = 0;
+            if(iosb){ iosb->Status = STATUS_SUCCESS; iosb->Information = sizeof(FILEFSVOL_NT); }
+            nt_leave(); return STATUS_SUCCESS;
+        }
+        if(cls == FS_ATTRIBUTE_INFO){
+            if(len < sizeof(FILEFSATTR_NT)){ nt_leave(); return STATUS_INFO_LENGTH_MISMATCH; }
+            FILEFSATTR_NT *d = (FILEFSATTR_NT*)info;
+            memset(d, 0, sizeof(*d));
+            d->FileSystemAttributes = 0;
+            d->MaximumComponentNameLength = 255;
+            d->FileSystemNameLength = 8;
+            d->FileSystemName[0]=L'N'; d->FileSystemName[1]=L'T';
+            d->FileSystemName[2]=L'F'; d->FileSystemName[3]=L'S';
+            if(iosb){ iosb->Status = STATUS_SUCCESS; iosb->Information = sizeof(FILEFSATTR_NT); }
+            nt_leave(); return STATUS_SUCCESS;
+        }
+        diag_hex("volX", (unsigned long)cls);
+        nt_leave(); return STATUS_INVALID_INFO_CLASS;
+    }
+    { NTSTATUS rc = ((PFN_NtQueryVolumeInformationFile)real_NtQueryVolumeInformationFile)(h, iosb, info, len, cls);
+      nt_leave(); return rc; }
+}
+
+static NTSTATUS NTAPI hook_NtWriteFile(HANDLE h, HANDLE ev, PVOID_NT apc, PVOID_NT apcCtx,
+        IOSTAT_NT *iosb, PVOID_NT buf, ULONG_NT len, long long *byteOffset, ULONG_NT *key){
+    (void)ev;(void)apc;(void)apcCtx;(void)buf;(void)byteOffset;(void)key;
+    if(!nt_enter(11)) return STATUS_ACCESS_DENIED;
+    VHSLOT *s = vh_slot(h);
+    if(s){
+        /* read-only virtual FS: pretends the write landed so mfplat does not abort */
+        if(iosb){ iosb->Status = STATUS_SUCCESS; iosb->Information = len; }
+        nt_leave(); return STATUS_SUCCESS;
+    }
+    { NTSTATUS rc = ((PFN_NtWriteFile)real_NtWriteFile)(h, ev, apc, apcCtx, iosb, buf, len, byteOffset, key);
+      nt_leave(); return rc; }
+}
+
+static NTSTATUS NTAPI hook_NtDeviceIoControlFile(HANDLE h, HANDLE ev, PVOID_NT apc, PVOID_NT apcCtx,
+        IOSTAT_NT *iosb, ULONG_NT code, PVOID_NT inBuf, ULONG_NT inLen, PVOID_NT outBuf, ULONG_NT outLen){
+    (void)ev;(void)apc;(void)apcCtx;(void)inBuf;(void)inLen;(void)outBuf;(void)outLen;
+    if(!nt_enter(12)) return STATUS_ACCESS_DENIED;
+    VHSLOT *s = vh_slot(h);
+    if(s){
+        diag_hex("ioc", (unsigned long)code);
+        nt_leave(); return (NTSTATUS)0xC0000010; /* STATUS_INVALID_DEVICE_REQUEST */
+    }
+    { NTSTATUS rc = ((PFN_NtDeviceIoControlFile)real_NtDeviceIoControlFile)(h, ev, apc, apcCtx, iosb, code, inBuf, inLen, outBuf, outLen);
+      nt_leave(); return rc; }
+}
+/* Install all Nt hooks. Each is skipped independently if its prologue is
+ * unexpected or resolution fails (safe fallback = current behaviour). */
+static void install_nt_hooks(void){
+    DWORD nt = ntdll_base();
+#ifdef ZBOX_DEBUG
+    ntlog_hex("ntdll_base", nt);
+    if(!nt){ ntlog("NTDLL_BASE_FAILED\n"); ntlog_flush(); return; }
+#endif
+    if(!nt) return;
+    pfn_NtMapViewOfSection   = (PFN_NtMapViewOfSection)export_addr(nt, "NtMapViewOfSection");
+    pfn_NtUnmapViewOfSection = (PFN_NtUnmapViewOfSection)export_addr(nt, "NtUnmapViewOfSection");
+    diag_sp("spNt");
+    diag_esp("Nt");
+    write_prog(46);  /* ntdll found, entering hook loop */
+    struct { const char *name; DWORD *real; DWORD detour; } hooks[] = {
+        { "NtCreateFile",              &real_NtCreateFile,              (DWORD)hook_NtCreateFile },
+        { "NtOpenFile",                &real_NtOpenFile,                (DWORD)hook_NtOpenFile },
+        { "NtClose",                   &real_NtClose,                   (DWORD)hook_NtClose },
+        { "NtReadFile",                &real_NtReadFile,                (DWORD)hook_NtReadFile },
+        { "NtQueryInformationFile",    &real_NtQueryInformationFile,    (DWORD)hook_NtQueryInformationFile },
+        { "NtSetInformationFile",      &real_NtSetInformationFile,      (DWORD)hook_NtSetInformationFile },
+        { "NtQueryAttributesFile",     &real_NtQueryAttributesFile,     (DWORD)hook_NtQueryAttributesFile },
+        { "NtQueryFullAttributesFile", &real_NtQueryFullAttributesFile, (DWORD)hook_NtQueryFullAttributesFile },
+        { "NtCreateSection",           &real_NtCreateSection,           (DWORD)hook_NtCreateSection },
+        { "NtFlushBuffersFile",        &real_NtFlushBuffersFile,        (DWORD)hook_NtFlushBuffersFile },
+        { "NtQueryVolumeInformationFile", &real_NtQueryVolumeInformationFile, (DWORD)hook_NtQueryVolumeInformationFile },
+    };
+    int n = (int)(sizeof(hooks)/sizeof(hooks[0]));
+    for(int i=0; i<n; i++){
+        write_prog(46+i);   /* always-on: start of hook i */
+        DWORD addr = export_addr(nt, hooks[i].name);
+        write_prog(66+i);   /* after export_addr of hook i */
+#ifdef ZBOX_DEBUG
+        {
+            char nm[40]; int k=0; const char *h2=hooks[i].name;
+            while(h2[k] && k<30){ nm[k]=h2[k]; k++; } nm[k]=0;
+            ntlog(nm);
+            ntlog_hex("  addr", addr);
+            if(addr){
+                unsigned char fb = ((unsigned char*)addr)[0];
+                ntlog_hex("  firstbyte", fb);
+                int okr = install_hook(addr, hooks[i].detour, hooks[i].real);
+                ntlog_hex("  installed", (unsigned long)okr);
+            } else { ntlog("  EXPORT_NOT_FOUND\n"); }
+        }
+#else
+        if(!addr) continue;
+        diag_sp("spL");
+        diag_hex("HI", (unsigned long)i);
+        install_hook(addr, hooks[i].detour, hooks[i].real);
+        diag_hex("INST", (unsigned long)i);   /* DIAG: install_hook returned for hook i */
+#endif
+    }
+    write_prog(56);   /* all Nt hooks installed */
+#ifdef ZBOX_DEBUG
+    ntlog_flush();
+#endif
+}
+
+/* Always-on (release too): write g_ntOverflow bitmask + final depth to zbox_ovf.txt.
+ * Non-zero bitmask => recursion confirmed (bit i = hook i hit NT_DEPTH_LIMIT). */
+static void write_ovf(void){
+#ifdef ZBOX_DEBUG
+    if(!(api_CreateFileW && api_WriteFile && api_CloseHandle)) return;
+    wchar_t path[] = { 'z','b','o','x','_','o','v','f','.','t','x','t',0 };
+    HANDLE h = api_CreateFileW(path, GENERIC_WRITE, 0, 0, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, 0);
+    if(h == INVALID_HANDLE_VALUE || h == 0) return;
+    char b[32]; int n=0;
+    const char *hex = "0123456789ABCDEF";
+    b[n++]='o'; b[n++]='v'; b[n++]='f'; b[n++]='=';
+    for(int i=7;i>=0;i--){ b[n++]=hex[(g_ntOverflow>>i)&0xF]; }
+    b[n++]=' '; b[n++]='d'; b[n++]='=';
+    int d = g_ntDepth; if(d<0) d=0;
+    b[n++]='0'+(d/10); b[n++]='0'+(d%10);
+    b[n++]='\n';
+    DWORD wr; api_WriteFile(h, b, (DWORD)n, &wr, 0);
+    api_CloseHandle(h);
+#endif
+}
 
 EXPORTED DWORD NTAPI zbox_tls_cb(void *hDllHandle, DWORD reason, void *reserved){
     (void)reserved;
@@ -757,9 +1688,7 @@ EXPORTED DWORD NTAPI zbox_tls_cb(void *hDllHandle, DWORD reason, void *reserved)
     api_MapViewOfFile    = (PFN_MapViewOfFile)   resolve_from_iat(exeBase, "KERNEL32.dll", "MapViewOfFile");
     api_UnmapViewOfFile  = (PFN_UnmapViewOfFile) resolve_from_iat(exeBase, "KERNEL32.dll", "UnmapViewOfFile");
     compute_exeDir();   /* archive root = container EXE's directory */
-#ifdef ZBOX_DEBUG
     write_prog(1);   /* entry */
-#endif
     decompress_and_load();
 #ifdef ZBOX_DEBUG
     write_prog(2);   /* decompressed */
@@ -785,6 +1714,18 @@ EXPORTED DWORD NTAPI zbox_tls_cb(void *hDllHandle, DWORD reason, void *reserved)
     hook_slot(iat_slot(exeBase, "KERNEL32.dll", "CreateFileMappingW"), (DWORD)hook_CreateFileMappingW, (DWORD*)&api_CreateFileMappingW);
     hook_slot(iat_slot(exeBase, "KERNEL32.dll", "CreateFileMappingA"), (DWORD)hook_CreateFileMappingA, (DWORD*)&api_CreateFileMappingA);
     hook_slot(iat_slot(exeBase, "KERNEL32.dll", "GetFileType"),         (DWORD)hook_GetFileType,         (DWORD*)&api_GetFileType);
+    write_prog(45);  /* about to install Nt hooks */
+#ifdef ZBOX_DEBUG
+    /* Open the diag handle BEFORE the Nt hooks go in (CreateFileW is safe now). */
+    {
+        wchar_t dpath[] = { 'z','b','o','x','_','n','t','e','n','.','t','x','t',0 };
+        g_diagH = api_CreateFileW(dpath, GENERIC_WRITE, 0, 0, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, 0);
+    }
+#endif
+    install_nt_hooks();   /* Nt-layer inline hooks: full memory serving (EVB parity) */
+    write_prog(57);  /* install_nt_hooks returned */
+    write_ovf();     /* always-on: dump recursion-overflow bitmask for stack-overflow diagnosis */
+    write_prog(58);  /* write_ovf done */
 #ifdef ZBOX_DEBUG
     write_prog(5);   /* all hooks installed */
     write_diag();

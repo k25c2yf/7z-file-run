@@ -796,6 +796,19 @@ static PFN_NtQueryAttributesFile Real_NtQueryAttributesFile = NULL;
 static PFN_NtCreateFile Real_NtCreateFile = NULL;
 static PFN_NtOpenFile Real_NtOpenFile = NULL;
 
+typedef NTSTATUS_ZB (NTAPI *PFN_NtQueryVolumeInformationFile)(
+    HANDLE, IO_STATUS_BLOCK_ZB *, PVOID, ULONG, ULONG);
+static PFN_NtQueryVolumeInformationFile Real_NtQueryVolumeInformationFile = NULL;
+
+typedef struct _FILE_FS_DEVICE_INFORMATION_ZB {
+    ULONG DeviceType;
+    ULONG Characteristics;
+} FILE_FS_DEVICE_INFORMATION_ZB;
+#define FileFsDeviceInformation_ZB 4
+#define FILE_DEVICE_DISK_ZB 7
+#define STATUS_INFO_LENGTH_MISMATCH_ZB ((NTSTATUS_ZB)0xC0000004L)
+#define STATUS_INVALID_INFO_CLASS_ZB ((NTSTATUS_ZB)0xC0000003L)
+
 /* Extract the wide path from an OBJECT_ATTRIBUTES. NT native paths carry a
  * "\??\X:\..." global-DOS-device prefix; strip it to get the Win32 form.
  * Only the "\??\" form is translated; other forms pass through unchanged. */
@@ -905,6 +918,29 @@ static NTSTATUS_ZB WINAPI Hook_NtOpenFile(PHANDLE out, ACCESS_MASK access,
         }
     }
     return Real_NtOpenFile(out, access, oa, iosb, share, opts);
+}
+
+/* GetFileType() is NtQueryVolumeInformationFile(FileFsDeviceInformation).
+ * mfplat queries the movie handle this way and rejects a fake RAM handle
+ * unless DeviceType is FILE_DEVICE_DISK (same bug as ONRAMADV). */
+static NTSTATUS_ZB WINAPI Hook_NtQueryVolumeInformationFile(HANDLE h,
+    IO_STATUS_BLOCK_ZB *iosb, PVOID info, ULONG len, ULONG cls) {
+    RAMH *r = ram_h(h);
+    if (r) {
+        vfs_log(L"NtQueryVolumeInformationFile ram h=%08lx cls=%lu len=%lu",
+                (unsigned long)h, (unsigned long)cls, (unsigned long)len);
+        if (cls == FileFsDeviceInformation_ZB) {
+            if (len < sizeof(FILE_FS_DEVICE_INFORMATION_ZB))
+                return STATUS_INFO_LENGTH_MISMATCH_ZB;
+            FILE_FS_DEVICE_INFORMATION_ZB *d = (FILE_FS_DEVICE_INFORMATION_ZB *)info;
+            d->DeviceType = FILE_DEVICE_DISK_ZB;
+            d->Characteristics = 0;
+            if (iosb) { iosb->Status = STATUS_SUCCESS_ZB; iosb->Information = sizeof(*d); }
+            return STATUS_SUCCESS_ZB;
+        }
+        return STATUS_INVALID_INFO_CLASS_ZB;
+    }
+    return Real_NtQueryVolumeInformationFile(h, iosb, info, len, cls);
 }
 
 /* ---------------- install ---------------- */
@@ -1045,9 +1081,11 @@ static void install(void) {
     hook_one(L"ntdll.dll", "NtQueryAttributesFile", (LPVOID)Hook_NtQueryAttributesFile, (LPVOID *)&Real_NtQueryAttributesFile);
     hook_one(L"ntdll.dll", "NtCreateFile", (LPVOID)Hook_NtCreateFile, (LPVOID *)&Real_NtCreateFile);
     hook_one(L"ntdll.dll", "NtOpenFile", (LPVOID)Hook_NtOpenFile, (LPVOID *)&Real_NtOpenFile);
-    vfs_log(L"install onram=%d ramCount=%d exeDir=%ls ntdll: qaf=%p cf=%p of=%p",
+    hook_one(L"ntdll.dll", "NtQueryVolumeInformationFile", (LPVOID)Hook_NtQueryVolumeInformationFile, (LPVOID *)&Real_NtQueryVolumeInformationFile);
+    vfs_log(L"install onram=%d ramCount=%d exeDir=%ls ntdll: qaf=%p cf=%p of=%p vol=%p",
             g_onram, g_ramCount, g_exeDir,
-            (void *)Real_NtQueryAttributesFile, (void *)Real_NtCreateFile, (void *)Real_NtOpenFile);
+            (void *)Real_NtQueryAttributesFile, (void *)Real_NtCreateFile, (void *)Real_NtOpenFile,
+            (void *)Real_NtQueryVolumeInformationFile);
 }
 
 BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID r) {
