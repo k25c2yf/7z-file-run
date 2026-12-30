@@ -442,6 +442,18 @@ static int path_is_media(const wchar_t *p) {
     }
     return 0;
 }
+static int path_is_dll(const wchar_t *p) {
+    if (!p) return 0;
+    size_t pl = wcslen(p);
+    return pl >= 4 && _wcsicmp(p + pl - 4, L".dll") == 0;
+}
+/* Write-only / delete-only opens stay on disk. mfplat movie opens are
+ * GENERIC_READ|GENERIC_WRITE and must still be served from RAM. */
+static int access_is_write_only(DWORD access) {
+    int wr = (access & (GENERIC_WRITE | FILE_WRITE_DATA | FILE_APPEND_DATA | DELETE)) != 0;
+    int rd = (access & (GENERIC_READ | FILE_READ_DATA | FILE_READ_ATTRIBUTES)) != 0;
+    return wr && !rd;
+}
 typedef HANDLE (WINAPI *PFN_CreateFileW)(LPCWSTR, DWORD, DWORD, LPSECURITY_ATTRIBUTES, DWORD, DWORD, HANDLE);
 static PFN_CreateFileW Real_CreateFileW = NULL;
 static __thread int g_cfwDepth = 0;
@@ -454,13 +466,17 @@ static HANDLE WINAPI Hook_CreateFileW(LPCWSTR name, DWORD access, DWORD share, L
      * a bogus "disk full". Thread-local so the guard survives both detours. */
     if (g_cfwDepth) return Real_CreateFileW(name, access, share, sa, disp, flags, templ);
     g_cfwDepth++;
-    if (g_onram && name && (access & GENERIC_WRITE) == 0 &&
+    if (g_onram && name && !access_is_write_only(access) &&
         (disp == OPEN_EXISTING || disp == OPEN_ALWAYS)) {
         RAMFILE *rf = ram_find(name);
         if (path_is_media(name))
-            cfm_log(L"CFW media open path=%ls ram=%d disp=%lu",
-                    name, rf ? 1 : 0, (unsigned long)disp);
-        if (rf) return ram_open(rf);
+            cfm_log(L"CFW media open path=%ls ram=%d disp=%lu acc=%08lx",
+                    name, rf ? 1 : 0, (unsigned long)disp, (unsigned long)access);
+        if (rf && !path_is_dll(name)) {
+            HANDLE rh = ram_open(rf);
+            g_cfwDepth--;
+            return rh;
+        }
     }
     wchar_t alt[MAX_PATH * 2];
     if (name && should_redirect(name, alt, MAX_PATH * 2)) name = alt;
@@ -494,13 +510,13 @@ static HANDLE WINAPI Hook_CreateFileA(LPCSTR name, DWORD access, DWORD share, LP
                                        DWORD disp, DWORD flags, HANDLE templ) {
     wchar_t w[MAX_PATH * 2]; w[0] = 0;
     if (name) MultiByteToWideChar(CP_ACP, 0, name, -1, w, MAX_PATH * 2);
-    if (g_onram && w[0] && (access & GENERIC_WRITE) == 0 &&
+    if (g_onram && w[0] && !access_is_write_only(access) &&
         (disp == OPEN_EXISTING || disp == OPEN_ALWAYS)) {
         RAMFILE *rf = ram_find(w);
         if (path_is_media(w))
-            cfm_log(L"CFA media open path=%ls ram=%d disp=%lu",
-                    w, rf ? 1 : 0, (unsigned long)disp);
-        if (rf) return ram_open(rf);
+            cfm_log(L"CFA media open path=%ls ram=%d disp=%lu acc=%08lx",
+                    w, rf ? 1 : 0, (unsigned long)disp, (unsigned long)access);
+        if (rf && !path_is_dll(w)) return ram_open(rf);
     }
     wchar_t alt[MAX_PATH * 2];
     if (w[0] && should_redirect(w, alt, MAX_PATH * 2)) {
@@ -780,7 +796,7 @@ typedef struct _OBJECT_ATTRIBUTES_ZB {
 typedef struct _IO_STATUS_BLOCK_ZB { NTSTATUS_ZB Status; ULONG_PTR Information; } IO_STATUS_BLOCK_ZB;
 typedef struct _FILE_BASIC_INFORMATION_ZB {
     LARGE_INTEGER CreationTime, LastAccessTime, LastWriteTime, ChangeTime;
-    ULONG FileAttributes;
+    ULONG FileAttributes; ULONG _pad;
 } FILE_BASIC_INFORMATION_ZB;
 
 typedef NTSTATUS_ZB (NTAPI *PFN_NtQueryAttributesFile)(
@@ -799,15 +815,71 @@ static PFN_NtOpenFile Real_NtOpenFile = NULL;
 typedef NTSTATUS_ZB (NTAPI *PFN_NtQueryVolumeInformationFile)(
     HANDLE, IO_STATUS_BLOCK_ZB *, PVOID, ULONG, ULONG);
 static PFN_NtQueryVolumeInformationFile Real_NtQueryVolumeInformationFile = NULL;
+typedef NTSTATUS_ZB (NTAPI *PFN_NtQueryInformationFile)(
+    HANDLE, IO_STATUS_BLOCK_ZB *, PVOID, ULONG, ULONG);
+static PFN_NtQueryInformationFile Real_NtQueryInformationFile = NULL;
+typedef NTSTATUS_ZB (NTAPI *PFN_NtSetInformationFile)(
+    HANDLE, IO_STATUS_BLOCK_ZB *, PVOID, ULONG, ULONG);
+static PFN_NtSetInformationFile Real_NtSetInformationFile = NULL;
+typedef NTSTATUS_ZB (NTAPI *PFN_NtReadFile)(
+    HANDLE, HANDLE, PVOID, PVOID, IO_STATUS_BLOCK_ZB *, PVOID, ULONG, PLARGE_INTEGER, PULONG);
+static PFN_NtReadFile Real_NtReadFile = NULL;
+typedef NTSTATUS_ZB (NTAPI *PFN_NtCreateSection)(
+    PHANDLE, ACCESS_MASK, OBJECT_ATTRIBUTES_ZB *, PLARGE_INTEGER, ULONG, ULONG, HANDLE);
+static PFN_NtCreateSection Real_NtCreateSection = NULL;
 
 typedef struct _FILE_FS_DEVICE_INFORMATION_ZB {
     ULONG DeviceType;
     ULONG Characteristics;
 } FILE_FS_DEVICE_INFORMATION_ZB;
+typedef struct { LARGE_INTEGER AllocationSize, EndOfFile; ULONG NumberOfLinks; UCHAR DeletePending, Directory; USHORT _pad; } FILE_STANDARD_INFORMATION_ZB;
+typedef struct { LARGE_INTEGER CurrentByteOffset; } FILE_POSITION_INFORMATION_ZB;
+typedef struct { LARGE_INTEGER AllocationSize; } FILE_ALLOCATION_INFORMATION_ZB;
+typedef struct { LARGE_INTEGER EndOfFile; } FILE_END_OF_FILE_INFORMATION_ZB;
+typedef struct { LARGE_INTEGER IndexNumber; } FILE_INTERNAL_INFORMATION_ZB;
+typedef struct { ULONG EaSize; } FILE_EA_INFORMATION_ZB;
+typedef struct { ULONG AccessFlags; } FILE_ACCESS_INFORMATION_ZB;
+typedef struct { ULONG Mode; } FILE_MODE_INFORMATION_ZB;
+typedef struct { ULONG AlignmentRequirement; } FILE_ALIGNMENT_INFORMATION_ZB;
+typedef struct {
+    LARGE_INTEGER CreationTime, LastAccessTime, LastWriteTime, ChangeTime;
+    LARGE_INTEGER AllocationSize, EndOfFile; ULONG FileAttributes; ULONG _pad;
+} FILE_NETWORK_OPEN_INFORMATION_ZB;
+typedef struct {
+    FILE_BASIC_INFORMATION_ZB Basic;
+    FILE_STANDARD_INFORMATION_ZB Standard;
+    LARGE_INTEGER IndexNumber;
+    ULONG EaSize;
+    ULONG AccessFlags;
+    LARGE_INTEGER CurrentByteOffset;
+    ULONG Mode;
+    ULONG AlignmentRequirement;
+    ULONG FileNameLength;
+} FILE_ALL_INFORMATION_ZB;
+typedef struct {
+    LARGE_INTEGER TotalAllocationUnits, AvailableAllocationUnits;
+    ULONG SectorsPerAllocationUnit, BytesPerSector;
+} FILE_FS_SIZE_INFORMATION_ZB;
 #define FileFsDeviceInformation_ZB 4
+#define FileFsSizeInformation_ZB 3
 #define FILE_DEVICE_DISK_ZB 7
 #define STATUS_INFO_LENGTH_MISMATCH_ZB ((NTSTATUS_ZB)0xC0000004L)
 #define STATUS_INVALID_INFO_CLASS_ZB ((NTSTATUS_ZB)0xC0000003L)
+#define FIC_BASIC_ZB 4
+#define FIC_STANDARD_ZB 5
+#define FIC_INTERNAL_ZB 6
+#define FIC_EA_ZB 7
+#define FIC_ACCESS_ZB 8
+#define FIC_NAME_ZB 9
+#define FIC_POSITION_ZB 14
+#define FIC_MODE_ZB 16
+#define FIC_ALIGNMENT_ZB 17
+#define FIC_ALL_ZB 18
+#define FIC_ALLOCATION_ZB 19
+#define FIC_EOF_ZB 20
+#define FIC_NETWORKOPEN_ZB 34
+#define FIC_VALIDLENGTH_ZB 39
+#define FIC_DISPOSITION_ZB 13
 
 /* Extract the wide path from an OBJECT_ATTRIBUTES. NT native paths carry a
  * "\??\X:\..." global-DOS-device prefix; strip it to get the Win32 form.
@@ -877,6 +949,20 @@ static NTSTATUS_ZB WINAPI Hook_NtQueryAttributesFile(OBJECT_ATTRIBUTES_ZB *oa,
     return STATUS_SUCCESS_ZB;
 }
 
+static HANDLE ram_serve_nt(RAMFILE *rf, const wchar_t *p, ACCESS_MASK access) {
+    if (!rf || access_is_write_only(access)) return NULL;
+    /* PE loader needs a real file for NtCreateSection of DLLs. Media and
+     * other packed files stay as fake RAM handles so mfplat sees FILE_DEVICE_DISK. */
+    if (path_is_dll(p)) {
+        HANDLE h = ram_materialize(rf, access, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE);
+        vfs_log(L"Nt serve DLL materialize %ls -> %ls", p, h ? L"ok" : L"NULL");
+        return h;
+    }
+    HANDLE h = ram_open(rf);
+    vfs_log(L"Nt serve RAM fake %ls -> %ls", p, h != INVALID_HANDLE_VALUE ? L"ok" : L"NULL");
+    return (h == INVALID_HANDLE_VALUE) ? NULL : h;
+}
+
 static NTSTATUS_ZB WINAPI Hook_NtCreateFile(PHANDLE out, ACCESS_MASK access,
     OBJECT_ATTRIBUTES_ZB *oa, IO_STATUS_BLOCK_ZB *iosb, PLARGE_INTEGER alloc,
     ULONG attrs, ULONG share, ULONG disp, ULONG opts, PVOID ea, ULONG ealen) {
@@ -884,10 +970,9 @@ static NTSTATUS_ZB WINAPI Hook_NtCreateFile(PHANDLE out, ACCESS_MASK access,
         wchar_t p[MAX_PATH * 2];
         if (nt_obj_path(oa, p, MAX_PATH * 2)) {
             RAMFILE *rf = ram_find(p);
-            vfs_log(L"NtCreateFile path=%ls -> %ls", p, rf ? L"RAM" : L"miss");
+            vfs_log(L"NtCreateFile path=%ls -> %ls acc=%08lx", p, rf ? L"RAM" : L"miss", (unsigned long)access);
             if (rf) {
-                HANDLE h = ram_materialize(rf, access, share);
-                vfs_log(L"NtCreateFile materialize %ls -> %ls", p, h ? L"ok" : L"NULL");
+                HANDLE h = ram_serve_nt(rf, p, access);
                 if (h) {
                     *out = h;
                     if (iosb) { iosb->Status = STATUS_SUCCESS_ZB; iosb->Information = 0; }
@@ -905,10 +990,9 @@ static NTSTATUS_ZB WINAPI Hook_NtOpenFile(PHANDLE out, ACCESS_MASK access,
         wchar_t p[MAX_PATH * 2];
         if (nt_obj_path(oa, p, MAX_PATH * 2)) {
             RAMFILE *rf = ram_find(p);
-            vfs_log(L"NtOpenFile path=%ls -> %ls", p, rf ? L"RAM" : L"miss");
+            vfs_log(L"NtOpenFile path=%ls -> %ls acc=%08lx", p, rf ? L"RAM" : L"miss", (unsigned long)access);
             if (rf) {
-                HANDLE h = ram_materialize(rf, access, share);
-                vfs_log(L"NtOpenFile materialize %ls -> %ls", p, h ? L"ok" : L"NULL");
+                HANDLE h = ram_serve_nt(rf, p, access);
                 if (h) {
                     *out = h;
                     if (iosb) { iosb->Status = STATUS_SUCCESS_ZB; iosb->Information = 0; }
@@ -938,9 +1022,190 @@ static NTSTATUS_ZB WINAPI Hook_NtQueryVolumeInformationFile(HANDLE h,
             if (iosb) { iosb->Status = STATUS_SUCCESS_ZB; iosb->Information = sizeof(*d); }
             return STATUS_SUCCESS_ZB;
         }
+        if (cls == FileFsSizeInformation_ZB) {
+            if (len < sizeof(FILE_FS_SIZE_INFORMATION_ZB))
+                return STATUS_INFO_LENGTH_MISMATCH_ZB;
+            FILE_FS_SIZE_INFORMATION_ZB *d = (FILE_FS_SIZE_INFORMATION_ZB *)info;
+            memset(d, 0, sizeof *d);
+            d->TotalAllocationUnits.QuadPart = 1;
+            d->SectorsPerAllocationUnit = 1;
+            d->BytesPerSector = 512;
+            if (iosb) { iosb->Status = STATUS_SUCCESS_ZB; iosb->Information = sizeof(*d); }
+            return STATUS_SUCCESS_ZB;
+        }
         return STATUS_INVALID_INFO_CLASS_ZB;
     }
     return Real_NtQueryVolumeInformationFile(h, iosb, info, len, cls);
+}
+
+static NTSTATUS_ZB WINAPI Hook_NtReadFile(HANDLE h, HANDLE ev, PVOID apc, PVOID apcCtx,
+    IO_STATUS_BLOCK_ZB *iosb, PVOID buf, ULONG len, PLARGE_INTEGER off, PULONG key) {
+    (void)ev; (void)apc; (void)apcCtx; (void)key;
+    RAMH *r = ram_h(h);
+    if (!r) return Real_NtReadFile(h, ev, apc, apcCtx, iosb, buf, len, off, key);
+    unsigned long long pos = off ? (unsigned long long)off->QuadPart : r->pos;
+    unsigned long long avail = (pos < r->f->size) ? r->f->size - pos : 0;
+    ULONG take = (avail < len) ? (ULONG)avail : len;
+    if (take && buf) memcpy(buf, r->f->data + pos, take);
+    if (!off) r->pos = pos + take;
+    if (iosb) { iosb->Status = STATUS_SUCCESS_ZB; iosb->Information = take; }
+    return STATUS_SUCCESS_ZB;
+}
+
+static NTSTATUS_ZB WINAPI Hook_NtQueryInformationFile(HANDLE h, IO_STATUS_BLOCK_ZB *iosb,
+    PVOID info, ULONG len, ULONG cls) {
+    RAMH *r = ram_h(h);
+    if (!r) return Real_NtQueryInformationFile(h, iosb, info, len, cls);
+    unsigned long long sz = r->f->size;
+    vfs_log(L"NtQueryInformationFile ram h=%08lx cls=%lu len=%lu", (unsigned long)h, (unsigned long)cls, (unsigned long)len);
+    switch (cls) {
+    case FIC_STANDARD_ZB: {
+        if (len < sizeof(FILE_STANDARD_INFORMATION_ZB)) return STATUS_INFO_LENGTH_MISMATCH_ZB;
+        FILE_STANDARD_INFORMATION_ZB *si = (FILE_STANDARD_INFORMATION_ZB *)info;
+        memset(si, 0, sizeof *si);
+        si->AllocationSize.QuadPart = (LONGLONG)sz;
+        si->EndOfFile.QuadPart = (LONGLONG)sz;
+        si->NumberOfLinks = 1;
+        if (iosb) { iosb->Status = STATUS_SUCCESS_ZB; iosb->Information = sizeof(*si); }
+        return STATUS_SUCCESS_ZB;
+    }
+    case FIC_POSITION_ZB: {
+        if (len < sizeof(FILE_POSITION_INFORMATION_ZB)) return STATUS_INFO_LENGTH_MISMATCH_ZB;
+        ((FILE_POSITION_INFORMATION_ZB *)info)->CurrentByteOffset.QuadPart = (LONGLONG)r->pos;
+        if (iosb) { iosb->Status = STATUS_SUCCESS_ZB; iosb->Information = sizeof(FILE_POSITION_INFORMATION_ZB); }
+        return STATUS_SUCCESS_ZB;
+    }
+    case FIC_ALLOCATION_ZB: {
+        if (len < sizeof(FILE_ALLOCATION_INFORMATION_ZB)) return STATUS_INFO_LENGTH_MISMATCH_ZB;
+        ((FILE_ALLOCATION_INFORMATION_ZB *)info)->AllocationSize.QuadPart = (LONGLONG)sz;
+        if (iosb) { iosb->Status = STATUS_SUCCESS_ZB; iosb->Information = sizeof(FILE_ALLOCATION_INFORMATION_ZB); }
+        return STATUS_SUCCESS_ZB;
+    }
+    case FIC_EOF_ZB:
+    case FIC_VALIDLENGTH_ZB: {
+        if (len < sizeof(FILE_END_OF_FILE_INFORMATION_ZB)) return STATUS_INFO_LENGTH_MISMATCH_ZB;
+        ((FILE_END_OF_FILE_INFORMATION_ZB *)info)->EndOfFile.QuadPart = (LONGLONG)sz;
+        if (iosb) { iosb->Status = STATUS_SUCCESS_ZB; iosb->Information = sizeof(FILE_END_OF_FILE_INFORMATION_ZB); }
+        return STATUS_SUCCESS_ZB;
+    }
+    case FIC_NETWORKOPEN_ZB: {
+        if (len < sizeof(FILE_NETWORK_OPEN_INFORMATION_ZB)) return STATUS_INFO_LENGTH_MISMATCH_ZB;
+        FILE_NETWORK_OPEN_INFORMATION_ZB *ni = (FILE_NETWORK_OPEN_INFORMATION_ZB *)info;
+        memset(ni, 0, sizeof *ni);
+        ni->AllocationSize.QuadPart = (LONGLONG)sz;
+        ni->EndOfFile.QuadPart = (LONGLONG)sz;
+        ni->FileAttributes = FILE_ATTRIBUTE_NORMAL;
+        if (iosb) { iosb->Status = STATUS_SUCCESS_ZB; iosb->Information = sizeof(*ni); }
+        return STATUS_SUCCESS_ZB;
+    }
+    case FIC_BASIC_ZB: {
+        if (len < sizeof(FILE_BASIC_INFORMATION_ZB)) return STATUS_INFO_LENGTH_MISMATCH_ZB;
+        FILE_BASIC_INFORMATION_ZB *bi = (FILE_BASIC_INFORMATION_ZB *)info;
+        memset(bi, 0, sizeof *bi);
+        bi->FileAttributes = FILE_ATTRIBUTE_NORMAL;
+        if (iosb) { iosb->Status = STATUS_SUCCESS_ZB; iosb->Information = sizeof(*bi); }
+        return STATUS_SUCCESS_ZB;
+    }
+    case FIC_INTERNAL_ZB: {
+        if (len < sizeof(FILE_INTERNAL_INFORMATION_ZB)) return STATUS_INFO_LENGTH_MISMATCH_ZB;
+        ((FILE_INTERNAL_INFORMATION_ZB *)info)->IndexNumber.QuadPart = (LONGLONG)(ULONG_PTR)h;
+        if (iosb) { iosb->Status = STATUS_SUCCESS_ZB; iosb->Information = sizeof(FILE_INTERNAL_INFORMATION_ZB); }
+        return STATUS_SUCCESS_ZB;
+    }
+    case FIC_EA_ZB: {
+        if (len < sizeof(FILE_EA_INFORMATION_ZB)) return STATUS_INFO_LENGTH_MISMATCH_ZB;
+        ((FILE_EA_INFORMATION_ZB *)info)->EaSize = 0;
+        if (iosb) { iosb->Status = STATUS_SUCCESS_ZB; iosb->Information = sizeof(FILE_EA_INFORMATION_ZB); }
+        return STATUS_SUCCESS_ZB;
+    }
+    case FIC_ACCESS_ZB: {
+        if (len < sizeof(FILE_ACCESS_INFORMATION_ZB)) return STATUS_INFO_LENGTH_MISMATCH_ZB;
+        ((FILE_ACCESS_INFORMATION_ZB *)info)->AccessFlags = GENERIC_READ | FILE_READ_DATA | FILE_READ_ATTRIBUTES;
+        if (iosb) { iosb->Status = STATUS_SUCCESS_ZB; iosb->Information = sizeof(FILE_ACCESS_INFORMATION_ZB); }
+        return STATUS_SUCCESS_ZB;
+    }
+    case FIC_MODE_ZB: {
+        if (len < sizeof(FILE_MODE_INFORMATION_ZB)) return STATUS_INFO_LENGTH_MISMATCH_ZB;
+        ((FILE_MODE_INFORMATION_ZB *)info)->Mode = 0;
+        if (iosb) { iosb->Status = STATUS_SUCCESS_ZB; iosb->Information = sizeof(FILE_MODE_INFORMATION_ZB); }
+        return STATUS_SUCCESS_ZB;
+    }
+    case FIC_ALIGNMENT_ZB: {
+        if (len < sizeof(FILE_ALIGNMENT_INFORMATION_ZB)) return STATUS_INFO_LENGTH_MISMATCH_ZB;
+        ((FILE_ALIGNMENT_INFORMATION_ZB *)info)->AlignmentRequirement = 0;
+        if (iosb) { iosb->Status = STATUS_SUCCESS_ZB; iosb->Information = sizeof(FILE_ALIGNMENT_INFORMATION_ZB); }
+        return STATUS_SUCCESS_ZB;
+    }
+    case FIC_NAME_ZB: {
+        if (len < 4) return STATUS_INFO_LENGTH_MISMATCH_ZB;
+        size_t nl = wcslen(r->f->name);
+        ULONG *nlen = (ULONG *)info;
+        *nlen = (ULONG)(nl * 2);
+        ULONG copy = (ULONG)nl;
+        if (4 + copy * 2 > len) copy = (len - 4) / 2;
+        if (copy) memcpy((char *)info + 4, r->f->name, copy * 2);
+        if (iosb) { iosb->Status = STATUS_SUCCESS_ZB; iosb->Information = 4 + copy * 2; }
+        return STATUS_SUCCESS_ZB;
+    }
+    case FIC_ALL_ZB: {
+        if (len < sizeof(FILE_ALL_INFORMATION_ZB)) return STATUS_INFO_LENGTH_MISMATCH_ZB;
+        FILE_ALL_INFORMATION_ZB *ai = (FILE_ALL_INFORMATION_ZB *)info;
+        memset(ai, 0, sizeof *ai);
+        ai->Basic.FileAttributes = FILE_ATTRIBUTE_NORMAL;
+        ai->Standard.AllocationSize.QuadPart = (LONGLONG)sz;
+        ai->Standard.EndOfFile.QuadPart = (LONGLONG)sz;
+        ai->Standard.NumberOfLinks = 1;
+        ai->IndexNumber.QuadPart = (LONGLONG)(ULONG_PTR)h;
+        ai->AccessFlags = GENERIC_READ | FILE_READ_DATA | FILE_READ_ATTRIBUTES;
+        ai->CurrentByteOffset.QuadPart = (LONGLONG)r->pos;
+        size_t nl = wcslen(r->f->name);
+        ai->FileNameLength = (ULONG)(nl * 2);
+        ULONG room = len - (ULONG)sizeof(FILE_ALL_INFORMATION_ZB);
+        ULONG copy = (ULONG)(nl * 2);
+        if (copy > room) copy = room;
+        if (copy) memcpy((char *)ai + sizeof(FILE_ALL_INFORMATION_ZB), r->f->name, copy);
+        if (iosb) { iosb->Status = STATUS_SUCCESS_ZB; iosb->Information = sizeof(*ai) + copy; }
+        return STATUS_SUCCESS_ZB;
+    }
+    default:
+        return STATUS_INVALID_INFO_CLASS_ZB;
+    }
+}
+
+static NTSTATUS_ZB WINAPI Hook_NtSetInformationFile(HANDLE h, IO_STATUS_BLOCK_ZB *iosb,
+    PVOID info, ULONG len, ULONG cls) {
+    RAMH *r = ram_h(h);
+    if (!r) return Real_NtSetInformationFile(h, iosb, info, len, cls);
+    if (cls == FIC_POSITION_ZB && len >= sizeof(FILE_POSITION_INFORMATION_ZB)) {
+        r->pos = (unsigned long long)((FILE_POSITION_INFORMATION_ZB *)info)->CurrentByteOffset.QuadPart;
+        if (iosb) { iosb->Status = STATUS_SUCCESS_ZB; iosb->Information = 0; }
+        return STATUS_SUCCESS_ZB;
+    }
+    if (cls == FIC_EOF_ZB || cls == FIC_VALIDLENGTH_ZB || cls == FIC_ALLOCATION_ZB || cls == FIC_DISPOSITION_ZB) {
+        if (iosb) { iosb->Status = STATUS_SUCCESS_ZB; iosb->Information = 0; }
+        return STATUS_SUCCESS_ZB;
+    }
+    if (iosb) { iosb->Status = STATUS_SUCCESS_ZB; iosb->Information = 0; }
+    return STATUS_SUCCESS_ZB;
+}
+
+static NTSTATUS_ZB WINAPI Hook_NtCreateSection(PHANDLE out, ACCESS_MASK access,
+    OBJECT_ATTRIBUTES_ZB *oa, PLARGE_INTEGER maxSize, ULONG prot, ULONG flags, HANDLE fileHandle) {
+    (void)oa; (void)access; (void)prot; (void)flags;
+    RAMH *r = ram_h(fileHandle);
+    if (r) {
+        DWORD hi = 0, lo = 0;
+        if (maxSize) {
+            unsigned long long sz = (unsigned long long)maxSize->QuadPart;
+            lo = (DWORD)sz; hi = (DWORD)(sz >> 32);
+        }
+        HANDLE sec = ram_mapping(r->f, NULL, hi, lo);
+        if (sec) {
+            if (out) *out = sec;
+            return STATUS_SUCCESS_ZB;
+        }
+    }
+    return Real_NtCreateSection(out, access, oa, maxSize, prot, flags, fileHandle);
 }
 
 /* ---------------- install ---------------- */
@@ -1082,10 +1347,16 @@ static void install(void) {
     hook_one(L"ntdll.dll", "NtCreateFile", (LPVOID)Hook_NtCreateFile, (LPVOID *)&Real_NtCreateFile);
     hook_one(L"ntdll.dll", "NtOpenFile", (LPVOID)Hook_NtOpenFile, (LPVOID *)&Real_NtOpenFile);
     hook_one(L"ntdll.dll", "NtQueryVolumeInformationFile", (LPVOID)Hook_NtQueryVolumeInformationFile, (LPVOID *)&Real_NtQueryVolumeInformationFile);
-    vfs_log(L"install onram=%d ramCount=%d exeDir=%ls ntdll: qaf=%p cf=%p of=%p vol=%p",
+    hook_one(L"ntdll.dll", "NtQueryInformationFile", (LPVOID)Hook_NtQueryInformationFile, (LPVOID *)&Real_NtQueryInformationFile);
+    hook_one(L"ntdll.dll", "NtSetInformationFile", (LPVOID)Hook_NtSetInformationFile, (LPVOID *)&Real_NtSetInformationFile);
+    hook_one(L"ntdll.dll", "NtReadFile", (LPVOID)Hook_NtReadFile, (LPVOID *)&Real_NtReadFile);
+    hook_one(L"ntdll.dll", "NtCreateSection", (LPVOID)Hook_NtCreateSection, (LPVOID *)&Real_NtCreateSection);
+    vfs_log(L"install onram=%d ramCount=%d exeDir=%ls ntdll: qaf=%p cf=%p of=%p vol=%p qif=%p sif=%p rf=%p cs=%p",
             g_onram, g_ramCount, g_exeDir,
             (void *)Real_NtQueryAttributesFile, (void *)Real_NtCreateFile, (void *)Real_NtOpenFile,
-            (void *)Real_NtQueryVolumeInformationFile);
+            (void *)Real_NtQueryVolumeInformationFile,
+            (void *)Real_NtQueryInformationFile, (void *)Real_NtSetInformationFile,
+            (void *)Real_NtReadFile, (void *)Real_NtCreateSection);
 }
 
 BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID r) {
