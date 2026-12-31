@@ -276,7 +276,8 @@ static void oap_list_free(oap_list *L) {
 
 #ifdef _WIN32
 static int oap_cmp_w(const void *a, const void *b) {
-    return wcscmp(*(wchar_t *const *)a, *(wchar_t *const *)b);
+    /* dirs/files are wchar_t[MAX_PATH] elements, not wchar_t*. */
+    return wcscmp((const wchar_t *)a, (const wchar_t *)b);
 }
 /* recursive walk mirroring os.walk(folder) with dirs.sort()/files.sort():
  * files of this level first (sorted), then each subdir (sorted) depth-first. */
@@ -307,9 +308,15 @@ static int oap_walk_w(const wchar_t *folder, const wchar_t *relprefix, oap_list 
     qsort(files, nf, sizeof *files, oap_cmp_w);
     for (int i = 0; i < nf && !rc; i++) {
         wchar_t full[MAX_PATH * 2], rel[MAX_PATH * 2];
-        swprintf(full, MAX_PATH * 2, L"%s\\%s", folder, files[i]);
-        if (relprefix[0]) swprintf(rel, MAX_PATH * 2, L"%s%s", relprefix, files[i]);
-        else              wcscpy(rel, files[i]);
+        /* MinGW swprintf L"%s" expects char*; use wcscpy/wcscat for wchar paths. */
+        if (wcslen(folder) + 1 + wcslen(files[i]) + 1 > MAX_PATH * 2) { rc = -1; break; }
+        wcscpy(full, folder); wcscat(full, L"\\"); wcscat(full, files[i]);
+        if (relprefix[0]) {
+            if (wcslen(relprefix) + wcslen(files[i]) + 1 > MAX_PATH * 2) { rc = -1; break; }
+            wcscpy(rel, relprefix); wcscat(rel, files[i]);
+        } else {
+            wcscpy(rel, files[i]);
+        }
         /* wchar_t is UTF-16LE on Windows: rel bytes ARE the archive name encoding */
         uint32_t rlen = (uint32_t)(wcslen(rel) * 2);
         uint64_t sz = 0;
@@ -322,9 +329,15 @@ static int oap_walk_w(const wchar_t *folder, const wchar_t *relprefix, oap_list 
     }
     for (int i = 0; i < nd && !rc; i++) {
         wchar_t sub[MAX_PATH * 2], pre[MAX_PATH * 2];
-        swprintf(sub, MAX_PATH * 2, L"%s\\%s", folder, dirs[i]);
-        if (relprefix[0]) swprintf(pre, MAX_PATH * 2, L"%s%s\\", relprefix, dirs[i]);
-        else              swprintf(pre, MAX_PATH * 2, L"%s\\", dirs[i]);
+        if (wcslen(folder) + 1 + wcslen(dirs[i]) + 1 > MAX_PATH * 2) { rc = -1; break; }
+        wcscpy(sub, folder); wcscat(sub, L"\\"); wcscat(sub, dirs[i]);
+        if (relprefix[0]) {
+            if (wcslen(relprefix) + wcslen(dirs[i]) + 2 > MAX_PATH * 2) { rc = -1; break; }
+            wcscpy(pre, relprefix); wcscat(pre, dirs[i]); wcscat(pre, L"\\");
+        } else {
+            if (wcslen(dirs[i]) + 2 > MAX_PATH * 2) { rc = -1; break; }
+            wcscpy(pre, dirs[i]); wcscat(pre, L"\\");
+        }
         if (oap_walk_w(sub, pre, L) != 0) rc = -1;
     }
 done:
@@ -419,7 +432,11 @@ static int oap_build_archive(const char *folder, unsigned char **out, size_t *ou
     size_t total = header_size + names_size + data_size;
 
     unsigned char *buf = (unsigned char *)malloc(total ? total : 1);
-    if (!buf) { oap_list_free(&L); return -1; }
+    if (!buf) {
+        fprintf(stderr, "onramadv: out of memory building archive (%llu bytes, %d files)\n",
+                (unsigned long long)total, L.n);
+        oap_list_free(&L); return -1;
+    }
     memset(buf, 0, total);
     buf[0] = '7'; buf[1] = 'Z'; buf[2] = 'B'; buf[3] = 'A';
     wr32(buf + 4, (uint32_t)L.n);
@@ -445,7 +462,13 @@ static int oap_build_archive(const char *folder, unsigned char **out, size_t *ou
 #ifdef _WIN32
         HANDLE hf = CreateFileW(e->full, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING,
                                 FILE_ATTRIBUTE_NORMAL, NULL);
-        if (hf == INVALID_HANDLE_VALUE) { fprintf(stderr, "onramadv: cannot open %ls\n", e->full); rc = -1; break; }
+        if (hf == INVALID_HANDLE_VALUE) {
+            char u8[MAX_PATH * 4];
+            int nu = WideCharToMultiByte(CP_UTF8, 0, e->full, -1, u8, (int)sizeof u8, NULL, NULL);
+            fprintf(stderr, "onramadv: cannot open %s (GetLastError=%lu)\n",
+                    nu ? u8 : "(path)", (unsigned long)GetLastError());
+            rc = -1; break;
+        }
         while (got < e->size) {
             DWORD chunk = (DWORD)((e->size - got > (16u << 20)) ? (16u << 20) : e->size - got);
             DWORD rd = 0;
@@ -602,7 +625,7 @@ int oap_pack(const char *main_exe, const char *runtime_dll, const char *out_exe,
         if (need > buf_cap) {
             buf_cap = need;
             unsigned char *nb = (unsigned char *)realloc(buf, buf_cap);
-            if (!nb) goto done;
+            if (!nb) { fprintf(stderr, "onramadv: out of memory growing runtime image for TLS callbacks\n"); goto done; }
             buf = nb;
             memset(buf + buf_len, 0, buf_cap - buf_len);
         }
@@ -633,7 +656,7 @@ int oap_pack(const char *main_exe, const char *runtime_dll, const char *out_exe,
         if (need > buf_cap) {
             buf_cap = need;
             unsigned char *nb = (unsigned char *)realloc(buf, buf_cap);
-            if (!nb) goto done;
+            if (!nb) { fprintf(stderr, "onramadv: out of memory creating TLS directory\n"); goto done; }
             buf = nb;
             memset(buf + buf_len, 0, buf_cap - buf_len);
         }
@@ -663,13 +686,20 @@ int oap_pack(const char *main_exe, const char *runtime_dll, const char *out_exe,
     size_t arch_len = 0;
     uint64_t arch_va = 0;
     if (archive_folder) {
-        if (oap_build_archive(archive_folder, &arch, &arch_len) != 0) goto done;
+        if (oap_build_archive(archive_folder, &arch, &arch_len) != 0) {
+            fprintf(stderr, "onramadv: archive build failed for folder %s\n", archive_folder);
+            goto done;
+        }
         uint32_t arch_off = oap_align_up((uint32_t)buf_len, 16);
         uint32_t need = arch_off + (uint32_t)arch_len;
         if (need > buf_cap) {
             buf_cap = need;
             unsigned char *nb = (unsigned char *)realloc(buf, buf_cap);
-            if (!nb) goto done;
+            if (!nb) {
+                fprintf(stderr, "onramadv: out of memory embedding archive (%llu bytes)\n",
+                        (unsigned long long)buf_cap);
+                goto done;
+            }
             buf = nb;
             memset(buf + buf_len, 0, buf_cap - buf_len);
         }
@@ -722,7 +752,7 @@ int oap_pack(const char *main_exe, const char *runtime_dll, const char *out_exe,
         fprintf(stderr, "onramadv: expanding headers by 0x%X (section table full)\n", shift);
         uint64_t new_len = (uint64_t)exe.len + shift;
         unsigned char *nd = (unsigned char *)realloc(exe.d, (size_t)new_len);
-        if (!nd) goto done;
+        if (!nd) { fprintf(stderr, "onramadv: out of memory expanding PE headers\n"); goto done; }
         memmove(nd + first_raw + shift, nd + first_raw, (size_t)(exe.len - first_raw));
         memset(nd + first_raw, 0, shift);
         exe.d = nd;
@@ -765,7 +795,11 @@ int oap_pack(const char *main_exe, const char *runtime_dll, const char *out_exe,
         uint64_t new_len = (uint64_t)raw_off + oap_align_up((uint32_t)buf_len, exe.filealign);
         if (new_len > exe.len) {
             unsigned char *nd = (unsigned char *)realloc(exe.d, (size_t)new_len);
-            if (!nd) goto done;
+            if (!nd) {
+                fprintf(stderr, "onramadv: out of memory writing .7zrt section (%llu bytes)\n",
+                        (unsigned long long)new_len);
+                goto done;
+            }
             memset(nd + exe.len, 0, (size_t)(new_len - exe.len));
             exe.d = nd;
             exe.len = (size_t)new_len;
@@ -782,6 +816,14 @@ int oap_pack(const char *main_exe, const char *runtime_dll, const char *out_exe,
         wr32(exe.d + exe.datadir + 9 * 8, tls_dir_rva);
         wr32(exe.d + exe.datadir + 9 * 8 + 4, tls_dir_size);
     }
+
+    /* --- 7b. clear Authenticode certificate table ---
+     * Firefox / Tor Browser / many signed EXEs keep a SECURITY data directory
+     * pointing at an overlay past the last section. We overwrite that overlay
+     * with .7zrt; leaving the directory set makes the image look "signed" with
+     * garbage and can confuse loaders / SmartScreen. */
+    wr32(exe.d + exe.datadir + 4 * 8, 0);
+    wr32(exe.d + exe.datadir + 4 * 8 + 4, 0);
 
     /* --- 8. clear DYNAMIC_BASE --- */
     {

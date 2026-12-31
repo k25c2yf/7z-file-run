@@ -128,7 +128,7 @@ static const wchar_t *g_str[3][S_COUNT] = {
         L"Clear all",
         L"Remove all %d file(s) from the list?",
         L"ONRAMADV (in-process, no loader)",
-        L"ONRAMADV requires a 32-bit main EXE.\nThe selected file is 64-bit.",
+        L"ONRAMADV runtime is missing from this build\n(cannot extract embedded rt2).\nRebuild the GUI with rt2_release.dll / rt2_release64.dll.",
     },
     { /* Traditional Chinese */
         L"7zBox - 將檔案封包成單一 EXE",
@@ -162,7 +162,7 @@ static const wchar_t *g_str[3][S_COUNT] = {
         L"全部清除",
         L"確定要清除全部 %d 個檔案？",
         L"ONRAMADV（進程內、不用 loader）",
-        L"ONRAMADV 需要 32-bit 主程序。\n所選檔案係 64-bit。",
+        L"此建置缺少 ONRAMADV runtime\n（無法抽出內嵌 rt2）。\n請用含 rt2_release.dll / rt2_release64.dll 的方式重新編譯 GUI。",
     },
     { /* Simplified Chinese */
         L"7zBox - 将文件封包成单一 EXE",
@@ -196,7 +196,7 @@ static const wchar_t *g_str[3][S_COUNT] = {
         L"全部清除",
         L"确定要清除全部 %d 个文件？",
         L"ONRAMADV（进程内、不用 loader）",
-        L"ONRAMADV 需要 32-bit 主程序。\n所选文件是 64-bit。",
+        L"此构建缺少 ONRAMADV runtime\n（无法抽出内嵌 rt2）。\n请用含 rt2_release.dll / rt2_release64.dll 的方式重新编译 GUI。",
     },
 };
 
@@ -279,6 +279,12 @@ typedef struct {
     char logpath[512];
 } RunJob;
 
+static void log_write_a(HANDLE h, const char *s) {
+    if (h == INVALID_HANDLE_VALUE || !s) return;
+    DWORD w = 0;
+    WriteFile(h, s, (DWORD)strlen(s), &w, NULL);
+}
+
 static DWORD WINAPI run_thread(LPVOID pv) {
     RunJob *job = (RunJob *)pv;
     DWORD rc = 1;
@@ -288,19 +294,33 @@ static DWORD WINAPI run_thread(LPVOID pv) {
      * does not work when the GUI is launched without a console (Task
      * Scheduler / Explorer): the CRT std fds are invalid at startup and
      * _dup2 into them silently loses all output. A child process instead
-     * gets valid std handles from STARTUPINFO, so its printf/fprintf work. */
+     * gets valid std handles from STARTUPINFO, so its printf/fprintf work.
+     *
+     * The GUI itself is linked with -mwindows, so the CHILD must re-bind
+     * CRT stdout/stderr to those handles (see gui_cli_bind_stdio). The log
+     * handle must also be inheritable or CreateProcess rejects it. */
     wchar_t self[MAX_PATH];
     GetModuleFileNameW(NULL, self, MAX_PATH);
 
     wchar_t logp[MAX_PATH];
     a2w(logp, MAX_PATH, job->logpath);
-    HANDLE hLog = CreateFileW(logp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
-                              FILE_ATTRIBUTE_NORMAL, NULL);
+    SECURITY_ATTRIBUTES sa;
+    memset(&sa, 0, sizeof sa);
+    sa.nLength = sizeof sa;
+    sa.bInheritHandle = TRUE;
+    HANDLE hLog = CreateFileW(logp, GENERIC_WRITE, FILE_SHARE_READ, &sa,
+                              CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hLog != INVALID_HANDLE_VALUE)
+        SetHandleInformation(hLog, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
 
     /* Command line: "self" argv[0] argv[1] ... (quote args containing spaces) */
     size_t cap = 16384;
     wchar_t *cl = (wchar_t *)malloc(cap * sizeof(wchar_t));
-    if (cl && hLog != INVALID_HANDLE_VALUE) {
+    if (!cl) {
+        log_write_a(hLog, "7zBox GUI: out of memory building packer command line\r\n");
+    } else if (hLog == INVALID_HANDLE_VALUE) {
+        rc = 1;
+    } else {
         int n = swprintf(cl, cap, L"\"%s\"", self);
         for (int i = 0; i < job->argc && n < (int)cap - 2 * MAX_PATH; i++) {
             wchar_t wbuf[MAX_PATH * 2];
@@ -310,14 +330,32 @@ static DWORD WINAPI run_thread(LPVOID pv) {
             else
                 n += swprintf(cl + n, cap - (size_t)n, L" %s", wbuf);
         }
+        /* Parent breadcrumb so the log is never empty even if the child
+         * (-mwindows) fails to bind CRT stdio and writes nothing. */
+        log_write_a(hLog, "=== 7zBox GUI packer child ===\r\n");
+        {
+            char cmd_a[8192];
+            int na = WideCharToMultiByte(CP_UTF8, 0, cl, -1, cmd_a,
+                                         (int)sizeof cmd_a - 3, NULL, NULL);
+            if (na > 1) {
+                if (na >= (int)sizeof cmd_a - 2) na = (int)sizeof cmd_a - 2;
+                cmd_a[na - 1] = '\r'; cmd_a[na] = '\n'; cmd_a[na + 1] = 0;
+                log_write_a(hLog, "cmdline: ");
+                log_write_a(hLog, cmd_a);
+            } else {
+                log_write_a(hLog, "cmdline: (failed to convert)\r\n");
+            }
+        }
         STARTUPINFOW si;
         memset(&si, 0, sizeof si);
         si.cb = sizeof si;
         si.dwFlags = STARTF_USESTDHANDLES;
-        si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+        /* Don't pass a non-inheritable console stdin into the child. */
+        si.hStdInput = INVALID_HANDLE_VALUE;
         si.hStdOutput = hLog;
         si.hStdError = hLog;
         PROCESS_INFORMATION pi;
+        memset(&pi, 0, sizeof pi);
         if (CreateProcessW(self, cl, NULL, NULL, TRUE, CREATE_NO_WINDOW,
                            NULL, NULL, &si, &pi)) {
             WaitForSingleObject(pi.hProcess, INFINITE);
@@ -325,14 +363,31 @@ static DWORD WINAPI run_thread(LPVOID pv) {
             CloseHandle(pi.hThread);
             CloseHandle(pi.hProcess);
         } else {
-            const char *emsg = "CreateProcess failed (cannot start packer child)\r\n";
-            DWORD w = 0;
-            WriteFile(hLog, emsg, (DWORD)strlen(emsg), &w, NULL);
+            char emsg[128];
+            snprintf(emsg, sizeof emsg,
+                     "CreateProcess failed (GetLastError=%lu)\r\n",
+                     (unsigned long)GetLastError());
+            log_write_a(hLog, emsg);
             rc = 1;
+        }
+        {
+            char emsg[64];
+            snprintf(emsg, sizeof emsg, "child exit code: %lu\r\n",
+                     (unsigned long)rc);
+            log_write_a(hLog, emsg);
         }
     }
     if (cl) free(cl);
-    if (hLog != INVALID_HANDLE_VALUE) CloseHandle(hLog);
+    if (hLog != INVALID_HANDLE_VALUE) {
+        FlushFileBuffers(hLog);
+        CloseHandle(hLog);
+    } else {
+        FILE *fp = fopen(job->logpath, "wb");
+        if (fp) {
+            fputs("7zBox GUI: cannot create log file for packer output\r\n", fp);
+            fclose(fp);
+        }
+    }
 
     PostMessageW(g_hMain, WM_RUN_DONE, (WPARAM)(intptr_t)rc, 0);
     return rc;
@@ -1638,28 +1693,50 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         int rc = (int)(intptr_t)wp;
         g_busy = 0;
         EnableWindow(g_hPack, TRUE);
+        /* Switch to the log tab so failures are visible without hunting. */
+        if (g_hTab) {
+            TabCtrl_SetCurSel(g_hTab, 1);
+            show_page(0);
+        }
         /* Read the captured output file and append it to the log. */
         wchar_t logp[MAX_PATH];
         a2w(logp, MAX_PATH, g_logpath);
         FILE *fp = _wfopen(logp, L"rb");
+        wchar_t hdr[160];
+        swprintf(hdr, 160, L"\r\n--- %s (exit %d) ---\r\n",
+                 rc == 0 ? L"OK" : L"FAILED", rc);
+        log_append(hdr);
         if (fp) {
-            char abuf[1024 * 16];
-            wchar_t buf[1024 * 16];
+            /* Read up to 64 KiB so large packer traces are not silently dropped. */
+            char abuf[1024 * 64];
+            wchar_t buf[1024 * 64];
             size_t got = fread(abuf, 1, sizeof abuf - 1, fp);
             abuf[got] = 0;
             fclose(fp);
             if (got) {
-                /* The packer writes ANSI (ACP) bytes; convert for display. */
-                MultiByteToWideChar(CP_ACP, 0, abuf, (int)got, buf,
-                                    (int)(sizeof buf / sizeof buf[0]) - 1);
-                wchar_t hdr[128];
-                swprintf(hdr, 128, L"\r\n--- %s (exit %d) ---\r\n",
-                         rc == 0 ? L"OK" : L"FAILED", rc);
-                log_append(hdr);
+                /* Child may write UTF-8 (our breadcrumbs) or ACP (CRT printf).
+                 * Try UTF-8 first; fall back to ACP. */
+                int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
+                                            abuf, (int)got, buf,
+                                            (int)(sizeof buf / sizeof buf[0]) - 1);
+                if (n <= 0)
+                    n = MultiByteToWideChar(CP_ACP, 0, abuf, (int)got, buf,
+                                            (int)(sizeof buf / sizeof buf[0]) - 1);
+                if (n < 0) n = 0;
+                buf[n] = 0;
                 log_append(buf);
+                if (got == sizeof abuf - 1)
+                    log_append(L"\r\n… (log truncated)\r\n");
+            } else if (rc != 0) {
+                log_append(L"(packer produced no output — see child exit code)\r\n");
             }
+        } else {
+            wchar_t miss[MAX_PATH + 64];
+            swprintf(miss, MAX_PATH + 64,
+                     L"(cannot open capture log: %s)\r\n", logp);
+            log_append(miss);
         }
-        /* Keep the log file for debugging (named ..._keep.txt). */
+        /* Keep the log file for debugging (named ..._keep). */
         {
             wchar_t keep[MAX_PATH];
             swprintf(keep, MAX_PATH, L"%s_keep", logp);
@@ -1677,6 +1754,54 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
 }
 
 /* ---- entry point ---- */
+
+/* Re-bind CRT stdin/stdout/stderr to the OS standard handles. Required when
+ * this -mwindows EXE is launched as a packer child with STARTF_USESTDHANDLES:
+ * without this, printf/fprintf silently discard output and the GUI log is
+ * empty even though packing failed. */
+static void gui_cli_bind_stdio(void) {
+    HANDLE ho = GetStdHandle(STD_OUTPUT_HANDLE);
+    HANDLE he = GetStdHandle(STD_ERROR_HANDLE);
+    HANDLE hi = GetStdHandle(STD_INPUT_HANDLE);
+    int fd_out = -1;
+
+    if (ho != NULL && ho != INVALID_HANDLE_VALUE) {
+        HANDLE dup = INVALID_HANDLE_VALUE;
+        if (DuplicateHandle(GetCurrentProcess(), ho, GetCurrentProcess(), &dup,
+                            0, FALSE, DUPLICATE_SAME_ACCESS)) {
+            fd_out = _open_osfhandle((intptr_t)dup, _O_APPEND | _O_WRONLY);
+        } else {
+            fd_out = _open_osfhandle((intptr_t)ho, _O_APPEND | _O_WRONLY);
+        }
+        if (fd_out >= 0) _dup2(fd_out, 1);
+    }
+    if (he != NULL && he != INVALID_HANDLE_VALUE) {
+        if (he == ho) {
+            _dup2(1, 2);
+        } else {
+            HANDLE dup = INVALID_HANDLE_VALUE;
+            int fd = -1;
+            if (DuplicateHandle(GetCurrentProcess(), he, GetCurrentProcess(), &dup,
+                                0, FALSE, DUPLICATE_SAME_ACCESS))
+                fd = _open_osfhandle((intptr_t)dup, _O_APPEND | _O_WRONLY);
+            else
+                fd = _open_osfhandle((intptr_t)he, _O_APPEND | _O_WRONLY);
+            if (fd >= 0) _dup2(fd, 2);
+        }
+    }
+    if (hi != NULL && hi != INVALID_HANDLE_VALUE) {
+        HANDLE dup = INVALID_HANDLE_VALUE;
+        int fd = -1;
+        if (DuplicateHandle(GetCurrentProcess(), hi, GetCurrentProcess(), &dup,
+                            0, FALSE, DUPLICATE_SAME_ACCESS))
+            fd = _open_osfhandle((intptr_t)dup, _O_RDONLY);
+        else
+            fd = _open_osfhandle((intptr_t)hi, _O_RDONLY);
+        if (fd >= 0) _dup2(fd, 0);
+    }
+    setvbuf(stdout, NULL, _IONBF, 0);
+    setvbuf(stderr, NULL, _IONBF, 0);
+}
 
 int WINAPI WinMain(HINSTANCE hinst, HINSTANCE prev, LPSTR cmd, int show) {
     (void)prev;
@@ -1696,15 +1821,24 @@ int WINAPI WinMain(HINSTANCE hinst, HINSTANCE prev, LPSTR cmd, int show) {
                 LocalFree(wargv);
                 return rc;
             }
+            /* -mwindows EXEs do not attach CRT stdio to STARTUPINFO handles
+             * unless we re-bind them; without this the GUI child writes
+             * nothing and the 記錄 tab stays blank on failure. */
+            gui_cli_bind_stdio();
             setup_embedded_7z();
             int is_pack = (wargc > 1 && _wcsicmp(wargv[1], L"pack") == 0);
-            int has_loader = 0;
-            for (int i = 2; i < wargc; i++)
+            int has_loader = 0, has_onramadv = 0;
+            for (int i = 2; i < wargc; i++) {
                 if (_wcsicmp(wargv[i], L"--loader") == 0) has_loader = 1;
+                if (_wcsicmp(wargv[i], L"--onramadv") == 0 ||
+                    _wcsicmp(wargv[i], L"--onramadv-runtime") == 0)
+                    has_onramadv = 1;
+            }
             wchar_t eldr[MAX_PATH];
             eldr[0] = 0;
             int extra = 0;
-            if (is_pack && !has_loader && wargc > 2) {
+            /* ONRAMADV does not use the external loader; do not auto-inject one. */
+            if (is_pack && !has_loader && !has_onramadv && wargc > 2) {
                 char ma[1024];
                 w2a(ma, sizeof ma, wargv[2]);
                 int mc = pe_machine(ma);
