@@ -852,6 +852,9 @@ int oap_pack(const char *main_exe, const char *runtime_dll, const char *out_exe,
     int rc = -1;
     unsigned char *buf = NULL;          /* .7zrt section content (runtime image + extras) */
     size_t buf_len = 0, buf_cap = 0;
+    unsigned char *arch = NULL;         /* embedded archive (early decl: error paths free it) */
+    size_t arch_len = 0;
+    uint64_t arch_va = 0;
 
     /* --- 1. runtime memory image (sections at their RVAs; skip .reloc) --- */
     buf_cap = rt.sizeofimage;
@@ -928,12 +931,12 @@ int oap_pack(const char *main_exe, const char *runtime_dll, const char *out_exe,
         tls_dir_off = tdo;
         uint64_t cb_va = exe.is64 ? rd64(exe.d + tls_dir_off + 24)
                                  : (uint64_t)rd32(exe.d + tls_dir_off + 12);
-        if (cb_va < exe.imagebase) {
+        if (cb_va && cb_va < exe.imagebase) {
             fprintf(stderr, "onramadv: TLS AddressOfCallBacks below ImageBase\n"); goto done;
         }
-        uint32_t arr_rva = (uint32_t)(cb_va - exe.imagebase);
+        uint32_t arr_rva = cb_va ? (uint32_t)(cb_va - exe.imagebase) : 0;
         unsigned char arr[512];
-        uint32_t got = oap_pe_get(&exe, arr_rva, 512, arr);
+        uint32_t got = arr_rva ? oap_pe_get(&exe, arr_rva, 512, arr) : 0;
         for (uint32_t i = 0; i + ptr_size <= got; i += ptr_size) {
             uint64_t c = exe.is64 ? rd64(arr + i) : (uint64_t)rd32(arr + i);
             if (c == 0) break;
@@ -1018,9 +1021,6 @@ int oap_pack(const char *main_exe, const char *runtime_dll, const char *out_exe,
     }
 
     /* --- 5b. embed archive + patch runtime cfg --- */
-    unsigned char *arch = NULL;
-    size_t arch_len = 0;
-    uint64_t arch_va = 0;
     if (archive_folder) {
         if (oap_build_archive(archive_folder, &arch, &arch_len) != 0) {
             fprintf(stderr, "onramadv: archive build failed for folder %s\n", archive_folder);
