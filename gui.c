@@ -1220,6 +1220,14 @@ static void browse_output(void) {
  * Table entries are 16 bytes: name_off u32, name_len u32, data_off u32,
  * data_size u32 (name_len in bytes).
  *
+ * Since container format v1 the packer also appends, after the archive:
+ *   - a NUL-terminated ASCII marker (OAP_MARKER_TEXT) naming the upstream
+ *     repository, and
+ *   - a '7ZPY' blob: magic + len(u32) + UTF-8 bytes of unpack_onramadv.py,
+ *     the Python unpacker itself. Extraction writes it to
+ *     <outdir>\unpack_onramadv.py so a recipient can recover the tool from
+ *     the container alone.
+ *
  * The magic 0x315A4243 also occurs as a code immediate in the runtime, so a
  * raw scan gives false hits; we validate each candidate by checking that
  * arch_va lands inside .7zrt and the bytes there carry a known archive magic.
@@ -1460,6 +1468,18 @@ static int unpack_container_w(const wchar_t *container, const wchar_t *outdir) {
         free(img);
         return 1;
     }
+    /* Self-description marker (NUL-terminated ASCII, added by the packer). */
+    {
+        const char *mk = OAP_MARKER_TEXT;
+        size_t mkl = strlen(mk);
+        for (uint64_t p = 0; p + mkl <= rawSize; p++) {
+            if (memcmp(sect + p, mk, mkl) == 0) {
+                printf("Marker  : %s\n", sect + p);
+                break;
+            }
+        }
+    }
+
     const unsigned char *a = sect + aOff;
     uint64_t asize = aSize;
     unsigned char *decomp = NULL;
@@ -1517,6 +1537,30 @@ static int unpack_container_w(const wchar_t *container, const wchar_t *outdir) {
         printf("Done: %ld file(s) written to ", n);
         print_w(outdir);
         printf("\n");
+    }
+
+    /* Embedded unpacker: '7ZPY' + len(u32) + UTF-8 bytes of
+     * unpack_onramadv.py. First structurally valid hit wins (the blob's own
+     * payload contains the literal '7ZPY' too, but it sits after the real
+     * magic). */
+    for (uint64_t p = 0; p + 8 <= rawSize; p++) {
+        if (memcmp(sect + p, "7ZPY", 4) != 0) continue;
+        uint32_t pyLen = rd32(sect + p + 4);
+        if (pyLen == 0 || pyLen > 4u * 1024u * 1024u || p + 8 + pyLen > rawSize) continue;
+        wchar_t upath[MAX_PATH * 4];
+        _snwprintf(upath, MAX_PATH * 4, L"%s\\unpack_onramadv.py", outdir);
+        upath[MAX_PATH * 4 - 1] = 0;
+        FILE *fp = _wfopen(upath, L"wb");
+        if (!fp) {
+            printf("  FAILED to write embedded unpacker (err=%lu)\n", GetLastError());
+        } else {
+            fwrite(sect + p + 8, 1, pyLen, fp);
+            fclose(fp);
+            printf("  ");
+            print_w(upath);
+            printf(" (%u bytes, embedded unpacker)\n", (unsigned)pyLen);
+        }
+        break;
     }
     free(decomp);
     free(img);

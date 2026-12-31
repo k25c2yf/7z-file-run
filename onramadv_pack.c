@@ -21,6 +21,10 @@
 #define OAP_CFG_MAGIC 0x315A4243u   /* 'CZB1' little-endian; rt2.c g_cfg magic */
 #endif
 
+/* Generated from onramadv/unpack_onramadv.py (see gen_unpack_embed.py):
+ * OAP_MARKER_TEXT + oap_unpack_py[] embedded into every container. */
+#include "onramadv/unpack_embed.h"
+
 #ifndef _WIN32
 #include <dirent.h>
 #include <sys/stat.h>
@@ -732,6 +736,32 @@ int oap_pack(const char *main_exe, const char *runtime_dll, const char *out_exe,
         }
         fprintf(stderr, "onramadv: archive %u bytes at VA 0x%llX (g_cfg @.7zrt+0x%X)\n",
                 (uint32_t)arch_len, (unsigned long long)arch_va, cfg_rva);
+    }
+
+    /* --- 5c. embed the unpacker script + discoverability marker ---
+     * Layout after the archive: NUL-terminated ASCII marker (found by
+     * `strings`, points analysts at the upstream repository), then
+     * '7ZPY' + len(u32) + UTF-8 bytes of unpack_onramadv.py so a recipient
+     * can recover the unpacker from the container itself. */
+    {
+        uint32_t m_off = oap_align_up((uint32_t)buf_len, 16);
+        uint32_t m_len = (uint32_t)sizeof(OAP_MARKER_TEXT "\0");
+        uint32_t py_off = oap_align_up(m_off + m_len, 16);
+        uint32_t need = py_off + 8 + OAP_UNPACK_PY_LEN;
+        if (need > buf_cap) {
+            buf_cap = need;
+            unsigned char *nb = (unsigned char *)realloc(buf, buf_cap);
+            if (!nb) { fprintf(stderr, "onramadv: out of memory embedding unpacker\n"); goto done; }
+            buf = nb;
+            memset(buf + buf_len, 0, buf_cap - buf_len);
+        }
+        memcpy(buf + m_off, OAP_MARKER_TEXT "\0", m_len);
+        wr32(buf + py_off, 0x59505A37u); /* '7ZPY' little-endian */
+        wr32(buf + py_off + 4, OAP_UNPACK_PY_LEN);
+        memcpy(buf + py_off + 8, oap_unpack_py, OAP_UNPACK_PY_LEN);
+        buf_len = need;
+        fprintf(stderr, "onramadv: marker %u bytes @.7zrt+0x%X; embedded unpacker %u bytes @.7zrt+0x%X\n",
+                m_len, m_off, OAP_UNPACK_PY_LEN, py_off);
     }
 
     /* --- 6. append .7zrt section --- */

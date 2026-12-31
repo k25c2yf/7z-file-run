@@ -6,6 +6,9 @@ Usage: pack_onramadv.py <in.exe> <runtime.dll> <out.exe>
 """
 import os, struct, sys
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from unpack_onramadv import MARKER_TEXT, MAGIC_PY  # single source of truth
+
 def align_up(v, a): return (v + a - 1) & ~(a - 1)
 
 CFG_MAGIC = 0x315A4243
@@ -204,6 +207,25 @@ def build(inpath, rtpath, outpath, arch_folder=None, compress=False):
         struct.pack_into('<II', buf, cfg_rva + 4, arch_va, len(blob))
         mode = f"LZMA {len(arch)}->{len(blob)}" if compress else f"uncompressed {len(blob)}"
         print(f"   archive: {mode} bytes at VA 0x{arch_va:08X} (g_cfg @.7zrt+0x{cfg_rva:X})")
+
+    # --- 5c. embed the unpacker script + discoverability marker ---
+    # Layout after the archive: NUL-terminated ASCII marker (found by `strings`),
+    # then '7ZPY' + len(u32) + UTF-8 bytes of unpack_onramadv.py so a recipient
+    # can recover the unpacker from the container itself.
+    marker = (MARKER_TEXT + '\0').encode('ascii')
+    m_off = align_up(len(buf), 16)
+    buf.extend(bytearray(m_off + len(marker) - len(buf)))
+    buf[m_off:m_off + len(marker)] = marker
+    py_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'unpack_onramadv.py')
+    with open(py_path, 'rb') as fh:
+        pyblob = fh.read()
+    py_off = align_up(len(buf), 16)
+    buf.extend(bytearray(py_off + 8 + len(pyblob) - len(buf)))
+    buf[py_off:py_off + 4] = MAGIC_PY
+    struct.pack_into('<I', buf, py_off + 4, len(pyblob))
+    buf[py_off + 8:py_off + 8 + len(pyblob)] = pyblob
+    print(f"   marker: {len(marker)} bytes @.7zrt+0x{m_off:X}; "
+          f"embedded unpacker: {len(pyblob)} bytes @.7zrt+0x{py_off:X}")
 
     # --- 6. append .7zrt section ---
     raw_off = align_up(max(s['raddr']+s['rsize'] for s in exe.sections), exe.filealign)
