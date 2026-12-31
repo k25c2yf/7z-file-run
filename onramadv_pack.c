@@ -2,10 +2,10 @@
  * C port of onramadv/pack_onramadv.py; #included by 7zbox.c so the CLI and
  * the GUI (which #includes 7zbox.c) share one implementation.
  *
- * Injects the freestanding runtime (rt2_release.dll) into a 32-bit EXE so its
- * TLS callback runs in-process before the entry point, with an embedded
- * in-memory VFS archive. No loader, no 7z, no extraction: the container is
- * the main EXE itself.
+ * Injects the freestanding runtime (rt2_release.dll / rt2_release64.dll) into
+ * a PE32 or PE32+ EXE so its TLS callback runs in-process before the entry
+ * point, with an embedded in-memory VFS archive. Runtime bitness must match
+ * the main EXE.
  *
  * First iteration: uncompressed '7ZBA' archive only. LZMA ('7ZCL') is a
  * follow-up (onramadv/lzma/ ships only the decoder, no encoder).
@@ -73,7 +73,7 @@ static void oap_u8_to_u16le(const unsigned char *s, size_t slen, unsigned char *
     }
 }
 
-/* ---- PE parsing (PE32 only, mirrors pack_onramadv.py class PE) ---- */
+/* ---- PE parsing (PE32 + PE32+) ---- */
 typedef struct {
     char name[9];
     uint32_t vsize, vaddr, rsize, raddr, off;
@@ -82,8 +82,10 @@ typedef struct {
 typedef struct {
     unsigned char *d;
     size_t len;
-    uint32_t e_lfanew, nsections, sohdr, opt, magic, imagebase;
+    uint32_t e_lfanew, nsections, sohdr, opt, magic;
+    uint64_t imagebase;
     uint32_t sectionalign, filealign, sizeofimage, dllchars_off, datadir, sect;
+    int is64;                 /* 1 if PE32+ (magic 0x20B) */
     oap_sect *sections;
 } oap_pe;
 
@@ -105,17 +107,23 @@ static int oap_pe_load(const char *path, oap_pe *pe) {
     pe->sohdr = rd16(d + lfanew + 20);
     pe->opt = lfanew + 24;
     pe->magic = rd16(d + pe->opt);
-    if (pe->magic != 0x10B) {
-        fprintf(stderr, "onramadv: %s is not PE32 (magic 0x%03X); ONRAMADV is 32-bit only\n",
+    if (pe->magic == 0x10B) {
+        pe->is64 = 0;
+        pe->imagebase = rd32(d + pe->opt + 28);
+        pe->datadir = pe->opt + 96;
+    } else if (pe->magic == 0x20B) {
+        pe->is64 = 1;
+        pe->imagebase = rd64(d + pe->opt + 24);
+        pe->datadir = pe->opt + 112;
+    } else {
+        fprintf(stderr, "onramadv: %s has unsupported optional-header magic 0x%03X\n",
                 path, pe->magic);
         return -1;
     }
-    pe->imagebase = rd32(d + pe->opt + 28);
     pe->sectionalign = rd32(d + pe->opt + 32);
     pe->filealign = rd32(d + pe->opt + 36);
     pe->sizeofimage = rd32(d + pe->opt + 56);
     pe->dllchars_off = pe->opt + 70;
-    pe->datadir = pe->opt + 96;
     pe->sect = pe->opt + pe->sohdr;
     if (pe->nsections == 0 || pe->nsections > 96) {
         fprintf(stderr, "onramadv: %s has implausible section count %u\n", path, pe->nsections);
@@ -462,8 +470,8 @@ static int oap_build_archive(const char *folder, unsigned char **out, size_t *ou
     return 0;
 }
 /* ---- main pack: port of pack_onramadv.py build() ----
- * main_exe: 32-bit EXE to inject into (becomes the container).
- * runtime_dll: rt2_release.dll (freestanding runtime, exports zbox_tls_cb + g_cfg).
+ * main_exe: PE32 or PE32+ EXE to inject into (becomes the container).
+ * runtime_dll: matching-bitness rt2 (exports zbox_tls_cb + g_cfg).
  * out_exe: output container path.
  * archive_folder: folder whose files are embedded as the in-memory VFS archive
  *   (relative paths become archive names); NULL = no archive.
@@ -478,6 +486,11 @@ int oap_pack(const char *main_exe, const char *runtime_dll, const char *out_exe,
     oap_pe exe, rt;
     if (oap_pe_load(main_exe, &exe) != 0) return -1;
     if (oap_pe_load(runtime_dll, &rt) != 0) { oap_pe_free(&exe); return -1; }
+    if (exe.is64 != rt.is64) {
+        fprintf(stderr, "onramadv: bitness mismatch: main is %s but runtime is %s\n",
+                exe.is64 ? "PE32+" : "PE32", rt.is64 ? "PE32+" : "PE32");
+        oap_pe_free(&exe); oap_pe_free(&rt); return -1;
+    }
 
     int rc = -1;
     unsigned char *buf = NULL;          /* .7zrt section content (runtime image + extras) */
@@ -507,8 +520,9 @@ int oap_pack(const char *main_exe, const char *runtime_dll, const char *out_exe,
         if (end > last) last = end;
     }
     uint32_t r7zrt_rva = oap_align_up(last, exe.sectionalign);
-    uint32_t inject_addr = exe.imagebase + r7zrt_rva;
-    uint32_t delta = (inject_addr - rt.imagebase) & 0xFFFFFFFFu;
+    uint64_t inject_addr = exe.imagebase + r7zrt_rva;
+    uint64_t delta64 = inject_addr - rt.imagebase;
+    uint32_t delta32 = (uint32_t)(delta64 & 0xFFFFFFFFu);
     for (uint32_t i = 0; i < rt.nsections; i++) {
         oap_sect *s = &rt.sections[i];
         if (strncmp(s->name, ".reloc", 6) != 0) continue;
@@ -520,27 +534,34 @@ int oap_pack(const char *main_exe, const char *runtime_dll, const char *out_exe,
             uint32_t block_size = rd32(rt.d + o + off + 4);
             if (page_rva == 0 && block_size == 0) break;
             if (block_size < 8) break;
-            for (uint32_t j = 0; j < (block_size - 8) / 2; j++) {
-                uint32_t e = rd16(rt.d + o + off + 8 + j * 2);
-                if ((e >> 12) == 3) {  /* HIGHLOW */
-                    uint32_t tgt = page_rva + (e & 0xFFF);
+            for (uint32_t j = 8; j + 2 <= block_size; j += 2) {
+                uint16_t e = rd16(rt.d + o + off + j);
+                uint16_t typ = e >> 12;
+                uint32_t tgt = page_rva + (e & 0xFFF);
+                if (typ == 3) {
                     if (tgt + 4 <= buf_len) {
                         uint32_t cur = rd32(buf + tgt);
-                        wr32(buf + tgt, (cur + delta) & 0xFFFFFFFFu);
+                        wr32(buf + tgt, (cur + delta32) & 0xFFFFFFFFu);
+                    }
+                } else if (typ == 10) {
+                    if (tgt + 8 <= buf_len) {
+                        uint64_t cur = rd64(buf + tgt);
+                        wr64(buf + tgt, cur + delta64);
                     }
                 }
             }
             off += block_size;
         }
-        break;  /* first .reloc section only (matches Python) */
+        break;
     }
 
     /* --- 3. EXE's existing TLS callback array --- */
     uint32_t tls_rva = rd32(exe.d + exe.datadir + 9 * 8);
-    unsigned char existing_cbs[512];   /* up to 126 existing callbacks */
+    unsigned char existing_cbs[1024];
     int n_existing = 0;
     uint32_t tls_dir_off = 0;
     int have_tls_dir = 0;
+    uint32_t ptr_size = exe.is64 ? 8u : 4u;
     if (tls_rva) {
         uint32_t tdo;
         if (oap_rva_to_off(&exe, tls_rva, &tdo) != 0) {
@@ -548,15 +569,20 @@ int oap_pack(const char *main_exe, const char *runtime_dll, const char *out_exe,
         }
         have_tls_dir = 1;
         tls_dir_off = tdo;
-        uint32_t cb_va = rd32(exe.d + tls_dir_off + 12);
-        uint32_t arr_rva = cb_va - exe.imagebase;
-        unsigned char arr[256];
-        uint32_t got = oap_pe_get(&exe, arr_rva, 256, arr);
-        for (uint32_t i = 0; i + 4 <= got; i += 4) {
-            uint32_t c = rd32(arr + i);
+        uint64_t cb_va = exe.is64 ? rd64(exe.d + tls_dir_off + 24)
+                                 : (uint64_t)rd32(exe.d + tls_dir_off + 12);
+        if (cb_va < exe.imagebase) {
+            fprintf(stderr, "onramadv: TLS AddressOfCallBacks below ImageBase\n"); goto done;
+        }
+        uint32_t arr_rva = (uint32_t)(cb_va - exe.imagebase);
+        unsigned char arr[512];
+        uint32_t got = oap_pe_get(&exe, arr_rva, 512, arr);
+        for (uint32_t i = 0; i + ptr_size <= got; i += ptr_size) {
+            uint64_t c = exe.is64 ? rd64(arr + i) : (uint64_t)rd32(arr + i);
             if (c == 0) break;
             if (n_existing >= 126) { fprintf(stderr, "onramadv: too many existing TLS callbacks\n"); goto done; }
-            wr32(existing_cbs + n_existing * 4, c);
+            if (exe.is64) wr64(existing_cbs + n_existing * 8, c);
+            else wr32(existing_cbs + n_existing * 4, (uint32_t)c);
             n_existing++;
         }
     }
@@ -566,31 +592,43 @@ int oap_pack(const char *main_exe, const char *runtime_dll, const char *out_exe,
     if (oap_pe_export_rva(&rt, "zbox_tls_cb", &my_cb_rva) != 0) {
         fprintf(stderr, "onramadv: zbox_tls_cb export not found in runtime\n"); goto done;
     }
-    uint32_t my_cb_va = (inject_addr + my_cb_rva) & 0xFFFFFFFFu;
+    uint64_t my_cb_va = inject_addr + my_cb_rva;
 
     /* --- 5. merged callback array appended after runtime image --- */
-    uint32_t cb_off = oap_align_up((uint32_t)rt.sizeofimage, 16);
-    uint32_t cb_bytes_len = (uint32_t)((n_existing + 2) * 4);
-    if (cb_off + cb_bytes_len > buf_cap) {
-        buf_cap = cb_off + cb_bytes_len;
-        unsigned char *nb = (unsigned char *)realloc(buf, buf_cap);
-        if (!nb) goto done;
-        buf = nb;
-        memset(buf + buf_len, 0, buf_cap - buf_len);
+    uint32_t cb_off = oap_align_up((uint32_t)buf_len, 16);
+    uint32_t cb_bytes_len = (uint32_t)(n_existing + 2) * ptr_size;
+    {
+        uint32_t need = cb_off + cb_bytes_len;
+        if (need > buf_cap) {
+            buf_cap = need;
+            unsigned char *nb = (unsigned char *)realloc(buf, buf_cap);
+            if (!nb) goto done;
+            buf = nb;
+            memset(buf + buf_len, 0, buf_cap - buf_len);
+        }
     }
-    for (int i = 0; i < n_existing; i++) wr32(buf + cb_off + i * 4, rd32(existing_cbs + i * 4));
-    wr32(buf + cb_off + n_existing * 4, my_cb_va);
-    wr32(buf + cb_off + (n_existing + 1) * 4, 0);
+    for (int i = 0; i < n_existing; i++) {
+        if (exe.is64) wr64(buf + cb_off + i * 8, rd64(existing_cbs + i * 8));
+        else wr32(buf + cb_off + i * 4, rd32(existing_cbs + i * 4));
+    }
+    if (exe.is64) {
+        wr64(buf + cb_off + n_existing * 8, my_cb_va);
+        wr64(buf + cb_off + (n_existing + 1) * 8, 0);
+    } else {
+        wr32(buf + cb_off + n_existing * 4, (uint32_t)my_cb_va);
+        wr32(buf + cb_off + (n_existing + 1) * 4, 0);
+    }
     buf_len = cb_off + cb_bytes_len;
-    uint32_t new_cb_va = (inject_addr + cb_off) & 0xFFFFFFFFu;
+    uint64_t new_cb_va = inject_addr + cb_off;
 
     /* --- 5a. create a TLS directory when the EXE has none --- */
     uint32_t new_tls_dir_off = 0;
     int created_tls_dir = 0;
+    uint32_t tls_dir_size = exe.is64 ? 40u : 24u;
     if (!have_tls_dir) {
         new_tls_dir_off = oap_align_up((uint32_t)buf_len, 16);
-        uint32_t tmpl_off = new_tls_dir_off + 24;   /* zeroed data template (size 0) */
-        uint32_t idx_off = tmpl_off + 16;           /* DWORD for AddressOfIndex */
+        uint32_t tmpl_off = new_tls_dir_off + tls_dir_size;
+        uint32_t idx_off = tmpl_off + 16;
         uint32_t need = idx_off + 4;
         if (need > buf_cap) {
             buf_cap = need;
@@ -599,14 +637,23 @@ int oap_pack(const char *main_exe, const char *runtime_dll, const char *out_exe,
             buf = nb;
             memset(buf + buf_len, 0, buf_cap - buf_len);
         }
-        uint32_t tmpl_va = (inject_addr + tmpl_off) & 0xFFFFFFFFu;
-        uint32_t idx_va = (inject_addr + idx_off) & 0xFFFFFFFFu;
-        wr32(buf + new_tls_dir_off + 0, tmpl_va);    /* StartAddressOfRawData */
-        wr32(buf + new_tls_dir_off + 4, tmpl_va);    /* EndAddressOfRawData (size 0) */
-        wr32(buf + new_tls_dir_off + 8, idx_va);     /* AddressOfIndex */
-        wr32(buf + new_tls_dir_off + 12, new_cb_va); /* AddressOfCallBacks */
-        wr32(buf + new_tls_dir_off + 16, 0);         /* SizeOfZeroFill */
-        wr32(buf + new_tls_dir_off + 20, 0);         /* Characteristics */
+        uint64_t tmpl_va = inject_addr + tmpl_off;
+        uint64_t idx_va = inject_addr + idx_off;
+        if (exe.is64) {
+            wr64(buf + new_tls_dir_off + 0, tmpl_va);
+            wr64(buf + new_tls_dir_off + 8, tmpl_va);
+            wr64(buf + new_tls_dir_off + 16, idx_va);
+            wr64(buf + new_tls_dir_off + 24, new_cb_va);
+            wr32(buf + new_tls_dir_off + 32, 0);
+            wr32(buf + new_tls_dir_off + 36, 0);
+        } else {
+            wr32(buf + new_tls_dir_off + 0, (uint32_t)tmpl_va);
+            wr32(buf + new_tls_dir_off + 4, (uint32_t)tmpl_va);
+            wr32(buf + new_tls_dir_off + 8, (uint32_t)idx_va);
+            wr32(buf + new_tls_dir_off + 12, (uint32_t)new_cb_va);
+            wr32(buf + new_tls_dir_off + 16, 0);
+            wr32(buf + new_tls_dir_off + 20, 0);
+        }
         buf_len = need;
         created_tls_dir = 1;
     }
@@ -614,7 +661,7 @@ int oap_pack(const char *main_exe, const char *runtime_dll, const char *out_exe,
     /* --- 5b. embed archive + patch runtime cfg --- */
     unsigned char *arch = NULL;
     size_t arch_len = 0;
-    uint32_t arch_va = 0;
+    uint64_t arch_va = 0;
     if (archive_folder) {
         if (oap_build_archive(archive_folder, &arch, &arch_len) != 0) goto done;
         uint32_t arch_off = oap_align_up((uint32_t)buf_len, 16);
@@ -628,32 +675,76 @@ int oap_pack(const char *main_exe, const char *runtime_dll, const char *out_exe,
         }
         memcpy(buf + arch_off, arch, arch_len);
         buf_len = need;
-        arch_va = (inject_addr + arch_off) & 0xFFFFFFFFu;
+        arch_va = inject_addr + arch_off;
         uint32_t cfg_rva = 0;
         if (oap_pe_export_rva(&rt, "g_cfg", &cfg_rva) != 0) {
             fprintf(stderr, "onramadv: g_cfg export not found in runtime\n"); goto done;
         }
-        if (cfg_rva + 8 > buf_len || rd32(buf + cfg_rva) != OAP_CFG_MAGIC) {
-            fprintf(stderr, "onramadv: g_cfg magic mismatch (got 0x%08X)\n",
-                    cfg_rva + 8 <= buf_len ? rd32(buf + cfg_rva) : 0);
-            goto done;
+        if (cfg_rva + 12 > buf_len) {
+            fprintf(stderr, "onramadv: g_cfg past end of runtime image\n"); goto done;
         }
-        wr32(buf + cfg_rva + 4, arch_va);
-        wr32(buf + cfg_rva + 8, (uint32_t)arch_len);
-        fprintf(stderr, "onramadv: archive %u bytes at VA 0x%08X (g_cfg @.7zrt+0x%X)\n",
-                (uint32_t)arch_len, arch_va, cfg_rva);
+        uint32_t cfg_magic = rd32(buf + cfg_rva);
+        if (exe.is64) {
+            if (cfg_magic != 0x325A4243u) {
+                fprintf(stderr, "onramadv: g_cfg magic mismatch for PE32+ (got 0x%08X, want CZB2)\n", cfg_magic);
+                goto done;
+            }
+            if (cfg_rva + 16 > buf_len) { fprintf(stderr, "onramadv: g_cfg CZB2 truncated\n"); goto done; }
+            wr32(buf + cfg_rva + 4, (uint32_t)arch_len);
+            wr64(buf + cfg_rva + 8, arch_va);
+        } else {
+            if (cfg_magic != 0x315A4243u) {
+                fprintf(stderr, "onramadv: g_cfg magic mismatch for PE32 (got 0x%08X, want CZB1)\n", cfg_magic);
+                goto done;
+            }
+            wr32(buf + cfg_rva + 4, (uint32_t)arch_va);
+            wr32(buf + cfg_rva + 8, (uint32_t)arch_len);
+        }
+        fprintf(stderr, "onramadv: archive %u bytes at VA 0x%llX (g_cfg @.7zrt+0x%X)\n",
+                (uint32_t)arch_len, (unsigned long long)arch_va, cfg_rva);
     }
 
     /* --- 6. append .7zrt section --- */
     uint32_t raw_end = 0;
+    uint32_t first_raw = 0xFFFFFFFFu;
     for (uint32_t i = 0; i < exe.nsections; i++) {
         uint32_t end = exe.sections[i].raddr + exe.sections[i].rsize;
         if (end > raw_end) raw_end = end;
+        if (exe.sections[i].raddr != 0 && exe.sections[i].raddr < first_raw)
+            first_raw = exe.sections[i].raddr;
+    }
+    if (first_raw == 0xFFFFFFFFu) first_raw = (uint32_t)exe.len;
+    uint32_t new_sect_off = exe.sect + exe.nsections * 40;
+    if (new_sect_off + 40 > first_raw) {
+        uint32_t shift = exe.filealign ? exe.filealign : 0x200;
+        while (new_sect_off + 40 > first_raw + shift)
+            shift += exe.filealign ? exe.filealign : 0x200;
+        fprintf(stderr, "onramadv: expanding headers by 0x%X (section table full)\n", shift);
+        uint64_t new_len = (uint64_t)exe.len + shift;
+        unsigned char *nd = (unsigned char *)realloc(exe.d, (size_t)new_len);
+        if (!nd) goto done;
+        memmove(nd + first_raw + shift, nd + first_raw, (size_t)(exe.len - first_raw));
+        memset(nd + first_raw, 0, shift);
+        exe.d = nd;
+        exe.len = (size_t)new_len;
+        for (uint32_t i = 0; i < exe.nsections; i++) {
+            if (exe.sections[i].raddr != 0) {
+                exe.sections[i].raddr += shift;
+                wr32(exe.d + exe.sections[i].off + 20, exe.sections[i].raddr);
+            }
+        }
+        first_raw += shift;
+        raw_end += shift;
+        uint32_t soh = rd32(exe.d + exe.opt + 60);
+        wr32(exe.d + exe.opt + 60, soh + shift);
+        if (have_tls_dir) {
+            uint32_t tdo;
+            if (oap_rva_to_off(&exe, tls_rva, &tdo) == 0) tls_dir_off = tdo;
+        }
     }
     uint32_t raw_off = oap_align_up(raw_end, exe.filealign);
-    uint32_t new_sect_off = exe.sect + exe.nsections * 40;
-    if (new_sect_off + 40 > raw_off) {
-        fprintf(stderr, "onramadv: no room for section header; need file rebuild\n");
+    if (new_sect_off + 40 > first_raw) {
+        fprintf(stderr, "onramadv: still no room for section header after expand\n");
         goto done;
     }
     {
@@ -684,11 +775,12 @@ int oap_pack(const char *main_exe, const char *runtime_dll, const char *out_exe,
 
     /* --- 7. wire up TLS AddressOfCallBacks --- */
     if (have_tls_dir) {
-        wr32(exe.d + tls_dir_off + 12, new_cb_va);
+        if (exe.is64) wr64(exe.d + tls_dir_off + 24, new_cb_va);
+        else wr32(exe.d + tls_dir_off + 12, (uint32_t)new_cb_va);
     } else {
         uint32_t tls_dir_rva = r7zrt_rva + new_tls_dir_off;
         wr32(exe.d + exe.datadir + 9 * 8, tls_dir_rva);
-        wr32(exe.d + exe.datadir + 9 * 8 + 4, 24);
+        wr32(exe.d + exe.datadir + 9 * 8 + 4, tls_dir_size);
     }
 
     /* --- 8. clear DYNAMIC_BASE --- */
@@ -735,8 +827,9 @@ int oap_pack(const char *main_exe, const char *runtime_dll, const char *out_exe,
         fclose(f);
         if (w != exe.len) { fprintf(stderr, "onramadv: short write %s\n", out_exe); goto done; }
     }
-    fprintf(stderr, "OK .7zrt RVA=0x%X inject=0x%08X delta=0x%08X\n", r7zrt_rva, inject_addr, delta);
-    fprintf(stderr, "   existing_cbs=%d my_cb=0x%08X%s\n", n_existing, my_cb_va,
+    fprintf(stderr, "OK .7zrt RVA=0x%X inject=0x%llX delta=0x%llX\n", r7zrt_rva,
+            (unsigned long long)inject_addr, (unsigned long long)(exe.is64 ? delta64 : (uint64_t)delta32));
+    fprintf(stderr, "   existing_cbs=%d my_cb=0x%llX%s\n", n_existing, (unsigned long long)my_cb_va,
             created_tls_dir ? " (created TLS dir)" : "");
     rc = 0;
 

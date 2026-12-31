@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""pack_onramadv.py - inject a freestanding runtime into a 32-bit EXE so its
+"""pack_onramadv.py - inject a freestanding runtime into a PE32 EXE (C packer also supports PE32+) so its
 TLS callback runs in-process before the entry point (EVB-style single container).
 
 Usage: pack_onramadv.py <in.exe> <runtime.dll> <out.exe>
@@ -54,7 +54,7 @@ class PE:
         self.sohdr = struct.unpack_from('<H', self.d, pe+20)[0]
         self.opt = pe + 24
         self.magic = struct.unpack_from('<H', self.d, self.opt)[0]
-        assert self.magic == 0x10B, 'only PE32 supported'
+        assert self.magic == 0x10B, 'PE32 supported in this script; use onramadv_pack.c / 7zbox for PE32+'
         self.imagebase = struct.unpack_from('<I', self.d, self.opt+28)[0]
         self.sectionalign = struct.unpack_from('<I', self.d, self.opt+32)[0]
         self.filealign = struct.unpack_from('<I', self.d, self.opt+36)[0]

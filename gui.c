@@ -918,18 +918,19 @@ static void do_pack(void) {
     if (g_opt_onramadv) {
         /* ONRAMADV: the main EXE becomes the outer PE with the runtime
          * injected (TLS callback -> in-memory VFS -> original EP in-process).
-         * No loader, no 7z archive. 32-bit main EXE only. */
-        if (machine != 0x014c) {
-            DeleteFileW(mfn);
-            MessageBoxW(g_hMain, S(S_WARN_ONRAMADV64), L"7zBox", MB_ICONWARNING);
-            return;
-        }
-        wchar_t rtp[MAX_PATH], rtf[MAX_PATH];
-        GetTempPathW(MAX_PATH, rtp);
-        swprintf(rtf, MAX_PATH, L"%ls7zbox_rt2.dll", rtp);
-        if (!extract_rcdata_to(80, rtf)) {
+         * No loader, no 7z archive. PE32 and PE32+ both supported. */
+        if (machine != 0x014c && machine != 0x8664) {
             DeleteFileW(mfn);
             MessageBoxW(g_hMain, S(S_WARN_LOADER), L"7zBox", MB_ICONWARNING);
+            return;
+        }
+        int rtid = (machine == 0x014c) ? 80 : 81; /* rt2 x86 / x64 */
+        wchar_t rtp[MAX_PATH], rtf[MAX_PATH];
+        GetTempPathW(MAX_PATH, rtp);
+        swprintf(rtf, MAX_PATH, L"%ls7zbox_rt2_%d.dll", rtp, rtid);
+        if (!extract_rcdata_to(rtid, rtf)) {
+            DeleteFileW(mfn);
+            MessageBoxW(g_hMain, S(S_WARN_ONRAMADV64), L"7zBox", MB_ICONWARNING);
             return;
         }
         argv[k++] = dup_a(L"--onramadv");
@@ -1216,13 +1217,21 @@ static int find_archive(const unsigned char *sect, uint64_t ssize,
                         uint64_t imagebase, uint32_t vaddr,
                         uint64_t *pOff, uint64_t *pSize) {
     uint64_t sect_va = imagebase + vaddr; /* VA where .7zrt starts */
-    /* Pass 1: g_cfg. */
+    /* Pass 1: g_cfg (CZB1 = PE32 layout, CZB2 = PE32+ layout). */
+#define ZBOX_CFG_MAGIC64 0x325A4243u
     for (uint64_t p = 0; p + 12 <= ssize; p++) {
-        if (rd32(sect + p) != ZBOX_CFG_MAGIC) continue;
-        uint32_t arch_va = rd32(sect + p + 4);
-        uint32_t arch_size = rd32(sect + p + 8);
+        uint32_t magic = rd32(sect + p);
+        uint64_t arch_va = 0;
+        uint32_t arch_size = 0;
+        if (magic == ZBOX_CFG_MAGIC) {
+            arch_va = rd32(sect + p + 4);
+            arch_size = rd32(sect + p + 8);
+        } else if (magic == ZBOX_CFG_MAGIC64 && p + 16 <= ssize) {
+            arch_size = rd32(sect + p + 4);
+            arch_va = rd64(sect + p + 8);
+        } else continue;
         if (arch_size == 0 || arch_va < sect_va) continue;
-        uint64_t off = (uint64_t)arch_va - sect_va;
+        uint64_t off = arch_va - sect_va;
         if (off + arch_size > ssize) continue;
         if (!archive_magic_ok(sect, ssize, off)) continue;
         *pOff = off;

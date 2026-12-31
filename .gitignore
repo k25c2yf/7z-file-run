@@ -12,3 +12,6 @@ obj_loader_win/
 *~
 Thumbs.db
 desktop.ini
+testdata/
+.wine-test*/
+7zbox

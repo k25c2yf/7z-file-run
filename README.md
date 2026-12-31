@@ -20,7 +20,7 @@ EXE** with a high-compression 7z payload appended to the PE file.
     `once` (default) extracts only when the data dir is missing; `always`
     re-extracts every run; `hash` skips per-file when size and CRC32 match.
 - **ONRAM-adv prototype** (`onramadv/`, experimental): an EVB-style
-  single-container in-process model — the runtime is injected as a TLS
+  single-container in-process model (PE32 and PE32+) — the runtime is injected as a TLS
   callback that serves the payload from memory before the original entry
   point runs (no extraction, no child process). See `onramadv/`.
 - **VFS hook** (Windows): a MinHook-based DLL injected into the packed

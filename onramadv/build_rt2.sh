@@ -1,23 +1,43 @@
 #!/bin/bash
-# build_rt2.sh - build the onramadv runtime DLL (rt2.dll) with LZMA support.
-# Two-stage: LzmaDec.c compiled in host mode (needs <string.h>), rt2.c compiled
-# freestanding (no CRT). LzmaDec.o only references _memcpy, which rt2.o provides.
+# build_rt2.sh - build the onramadv runtime DLL (rt2) with LZMA support.
+# Builds both 32-bit and 64-bit freestanding DLLs by default.
 set -e
 cd "$(dirname "$0")"
-ZIG="${ZIG:-$HOME/.local/lib/python3.12/site-packages/ziglang/zig}"
-OUT="${1:-rt2.dll}"
 
-echo "[1/3] compile lzma/LzmaDec.c (host mode)..."
-"$ZIG" cc -target x86-windows-gnu -c -fno-stack-protector -O2 lzma/LzmaDec.c -o /tmp/lzmdec.o
+CC32="${CC32:-i686-w64-mingw32-gcc}"
+CC64="${CC64:-x86_64-w64-mingw32-gcc}"
+if ! command -v "$CC32" >/dev/null 2>&1; then
+  ZIG="${ZIG:-$HOME/.local/lib/python3.12/site-packages/ziglang/zig}"
+  if [ -x "$ZIG" ]; then
+    CC32="$ZIG cc -target x86-windows-gnu"
+    CC64="$ZIG cc -target x86_64-windows-gnu"
+  fi
+fi
 
 DBGFLAGS=""
-if [ "${ZBOX_DEBUG:-0}" = "1" ]; then DBGFLAGS="-DZBOX_DEBUG"; echo "    (debug build: ZBOX_DEBUG)"; fi
-echo "[2/3] compile rt2.c (freestanding)..."
-"$ZIG" cc -target x86-windows-gnu -c -ffreestanding -nostdlib -fno-sanitize=all \
-    -Wno-unused-command-line-argument $DBGFLAGS rt2.c -o /tmp/rt2.o
+if [ "${ZBOX_DEBUG:-0}" = "1" ]; then DBGFLAGS="-DZBOX_DEBUG"; echo "(debug build: ZBOX_DEBUG)"; fi
 
-echo "[3/3] link -> $OUT ..."
-"$ZIG" cc -target x86-windows-gnu -shared -nostdlib -fno-sanitize=all \
-    -Wl,--entry=DllMain /tmp/rt2.o /tmp/lzmdec.o -o "$OUT"
+build_one() {
+  local bits="$1" out="$2" cc="$3" entry="$4" image_base="$5"
+  local tmp="/tmp/zbox_rt2_${bits}"
+  mkdir -p "$tmp"
+  echo "[$bits] compile lzma/LzmaDec.c (host mode)..."
+  $cc -c -fno-stack-protector -O2 lzma/LzmaDec.c -o "$tmp/lzmdec.o"
+  echo "[$bits] compile rt2.c (freestanding)..."
+  $cc -c -ffreestanding -nostdlib -fno-stack-protector -O2 $DBGFLAGS rt2.c -o "$tmp/rt2.o"
+  echo "[$bits] link -> $out ..."
+  $cc -shared -nostdlib -fno-stack-protector \
+      -Wl,--entry=$entry -Wl,--image-base,$image_base \
+      "$tmp/rt2.o" "$tmp/lzmdec.o" -o "$out"
+  echo "OK: $out ($(wc -c < "$out") bytes)"
+}
 
-echo "OK: $OUT ($(stat -c%s "$OUT") bytes)"
+MODE="${1:-all}"
+case "$MODE" in
+  x86|32) build_one 32 rt2_release.dll "$CC32" _DllMain@12 0x10000000 ;;
+  x64|64) build_one 64 rt2_release64.dll "$CC64" DllMain 0x180000000 ;;
+  all|*)
+    build_one 32 rt2_release.dll "$CC32" _DllMain@12 0x10000000
+    build_one 64 rt2_release64.dll "$CC64" DllMain 0x180000000
+    ;;
+esac

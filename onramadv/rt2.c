@@ -1,8 +1,9 @@
-/* rt2.c - onramadv runtime Phase 2a.
+/* rt2.c - onramadv runtime Phase 2a (x86 + x64).
  * TLS callback resolves KERNEL32 from the host IAT, patches
  * CreateFileW / ReadFile / CloseHandle, and serves files from an
  * uncompressed archive embedded by the packer ("7ZBA" format).
- * Freestanding (-nostdlib). Exports zbox_tls_cb for the packer. */
+ * Freestanding (-nostdlib). Exports zbox_tls_cb for the packer.
+ * Build twice: i686 and x86_64. */
 typedef unsigned char  BYTE;
 typedef unsigned short WORD;
 typedef unsigned int   DWORD;
@@ -13,6 +14,13 @@ typedef const void*    LPCVOID;
 typedef unsigned short wchar_t;
 typedef const wchar_t *LPCWSTR;
 typedef wchar_t *LPWSTR;
+#ifdef _WIN64
+typedef unsigned long long UPTR;
+typedef unsigned long long SIZE_T_NT;
+#else
+typedef unsigned long UPTR;
+typedef unsigned long SIZE_T_NT;
+#endif
 #define NTAPI __stdcall
 #define EXPORTED __attribute__((dllexport))
 
@@ -32,12 +40,12 @@ typedef BOOL   (NTAPI *PFN_WriteFile)(HANDLE, LPCVOID, DWORD, DWORD*, LPVOID);
 typedef BOOL   (NTAPI *PFN_CloseHandle)(HANDLE);
 typedef HANDLE (NTAPI *PFN_CreateFileMappingW)(HANDLE, LPVOID, DWORD, DWORD, DWORD, LPCWSTR);
 typedef HANDLE (NTAPI *PFN_CreateFileMappingA)(HANDLE, LPVOID, DWORD, DWORD, DWORD, const char*);
-typedef LPVOID (NTAPI *PFN_MapViewOfFile)(HANDLE, DWORD, DWORD, DWORD, unsigned long);
+typedef LPVOID (NTAPI *PFN_MapViewOfFile)(HANDLE, DWORD, DWORD, DWORD, SIZE_T_NT);
 typedef BOOL   (NTAPI *PFN_UnmapViewOfFile)(LPVOID);
-typedef BOOL   (NTAPI *PFN_VirtualProtect)(LPVOID, DWORD, DWORD, DWORD*);
-typedef LPVOID (NTAPI *PFN_VirtualAlloc)(LPVOID, unsigned long, DWORD, DWORD);
-typedef BOOL   (NTAPI *PFN_VirtualFree)(LPVOID, unsigned long, DWORD);
-typedef long   (NTAPI *PFN_NtAllocateVirtualMemory)(HANDLE, void**, unsigned long, unsigned long*, DWORD, DWORD);
+typedef BOOL   (NTAPI *PFN_VirtualProtect)(LPVOID, SIZE_T_NT, DWORD, DWORD*);
+typedef LPVOID (NTAPI *PFN_VirtualAlloc)(LPVOID, SIZE_T_NT, DWORD, DWORD);
+typedef BOOL   (NTAPI *PFN_VirtualFree)(LPVOID, SIZE_T_NT, DWORD);
+typedef long   (NTAPI *PFN_NtAllocateVirtualMemory)(HANDLE, void**, UPTR, SIZE_T_NT*, DWORD, DWORD);
 typedef BOOL   (NTAPI *PFN_SetLastError)(DWORD);
 typedef DWORD  (NTAPI *PFN_GetFileSize)(HANDLE, DWORD*);
 typedef DWORD  (NTAPI *PFN_SetFilePointer)(HANDLE, long, long*, DWORD);
@@ -48,14 +56,14 @@ typedef BOOL   (NTAPI *PFN_FindNextFileW)(HANDLE, void*);
 typedef BOOL   (NTAPI *PFN_FindClose)(HANDLE);
 typedef DWORD  (NTAPI *PFN_GetModuleFileNameW)(HANDLE, LPWSTR, DWORD);
 typedef DWORD  (NTAPI *PFN_GetFileType)(HANDLE);
-typedef void   (NTAPI *PFN_FlushInstructionCache)(HANDLE, LPCVOID, unsigned long);
+typedef void   (NTAPI *PFN_FlushInstructionCache)(HANDLE, LPCVOID, SIZE_T_NT);
 
-/* ---- NT native types (x86, freestanding) ---- */
+/* ---- NT native types (freestanding; pointer-sized fields track _WIN64) ---- */
 typedef long           NTSTATUS;
 typedef unsigned long  ULONG_NT;
 typedef unsigned short USHORT_NT;
 typedef unsigned char  UCHAR_NT;
-typedef unsigned long  ULONG_PTR_NT;   /* x86: 4 bytes */
+typedef UPTR           ULONG_PTR_NT;
 typedef void*          PVOID_NT;
 typedef HANDLE*        PHANDLE_NT;
 
@@ -64,7 +72,11 @@ typedef struct {
     ULONG_NT Length; HANDLE RootDirectory; UNISTR_NT *ObjectName;
     ULONG_NT Attributes; PVOID_NT SecurityDescriptor; PVOID_NT SecurityQualityOfService;
 } OBJATTR_NT;
+#ifdef _WIN64
+typedef struct { union { NTSTATUS Status; PVOID_NT Pointer; }; ULONG_PTR_NT Information; } IOSTAT_NT;
+#else
 typedef struct { NTSTATUS Status; ULONG_PTR_NT Information; } IOSTAT_NT;  /* x86: 8 bytes */
+#endif
 typedef struct { long long CreationTime, LastAccessTime, LastWriteTime, ChangeTime; ULONG_NT FileAttributes; ULONG_NT _pad; } FILEBASIC_NT;
 typedef struct { long long CreationTime, LastAccessTime, LastWriteTime, ChangeTime; long long AllocationSize, EndOfFile; ULONG_NT FileAttributes; ULONG_NT _pad; } FILENETOPEN_NT;
 typedef struct { long long AllocationSize; long long EndOfFile; ULONG_NT NumberOfLinks; UCHAR_NT DeletePending; UCHAR_NT Directory; USHORT_NT _pad; } FILESTDINFO_NT;
@@ -166,19 +178,19 @@ typedef NTSTATUS (NTAPI *PFN_NtDeviceIoControlFile)(HANDLE, HANDLE, PVOID_NT, PV
 typedef NTSTATUS (NTAPI *PFN_NtMapViewOfSection)(HANDLE, HANDLE, void**, ULONG_NT, ULONG_NT, long long*, ULONG_NT*, ULONG_NT, ULONG_NT, ULONG_NT);
 typedef NTSTATUS (NTAPI *PFN_NtUnmapViewOfSection)(HANDLE, void*);
 
-static DWORD real_NtCreateFile = 0;
-static DWORD real_NtOpenFile = 0;
-static DWORD real_NtClose = 0;
-static DWORD real_NtReadFile = 0;
-static DWORD real_NtQueryInformationFile = 0;
-static DWORD real_NtSetInformationFile = 0;
-static DWORD real_NtQueryAttributesFile = 0;
-static DWORD real_NtQueryFullAttributesFile = 0;
-static DWORD real_NtCreateSection = 0;
-static DWORD real_NtFlushBuffersFile = 0;
-static DWORD real_NtQueryVolumeInformationFile = 0;
-static DWORD real_NtWriteFile = 0;
-static DWORD real_NtDeviceIoControlFile = 0;
+static UPTR real_NtCreateFile = 0;
+static UPTR real_NtOpenFile = 0;
+static UPTR real_NtClose = 0;
+static UPTR real_NtReadFile = 0;
+static UPTR real_NtQueryInformationFile = 0;
+static UPTR real_NtSetInformationFile = 0;
+static UPTR real_NtQueryAttributesFile = 0;
+static UPTR real_NtQueryFullAttributesFile = 0;
+static UPTR real_NtCreateSection = 0;
+static UPTR real_NtFlushBuffersFile = 0;
+static UPTR real_NtQueryVolumeInformationFile = 0;
+static UPTR real_NtWriteFile = 0;
+static UPTR real_NtDeviceIoControlFile = 0;
 static PFN_NtMapViewOfSection   pfn_NtMapViewOfSection = 0;
 static PFN_NtUnmapViewOfSection pfn_NtUnmapViewOfSection = 0;
 
@@ -191,7 +203,7 @@ static PFN_CreateFileMappingA api_CreateFileMappingA = 0;
 static PFN_MapViewOfFile api_MapViewOfFile = 0;
 static PFN_UnmapViewOfFile api_UnmapViewOfFile = 0;
 static PFN_VirtualProtect api_VirtualProtect = 0;
-static DWORD g_exeBase = 0;   /* host EXE base, set in TLS callback */
+static UPTR g_exeBase = 0;   /* host EXE base, set in TLS callback */
 static PFN_SetLastError      api_SetLastError = 0;
 static PFN_GetFileSize       api_GetFileSize = 0;
 static PFN_SetFilePointer    api_SetFilePointer = 0;
@@ -203,15 +215,18 @@ static PFN_FindClose         api_FindClose = 0;
 static PFN_GetModuleFileNameW api_GetModuleFileNameW = 0;
 static PFN_GetFileType       api_GetFileType = 0;
 
-/* ---- LZMA SDK minimal declarations (ABI-compatible with LzmaDec.h, 32-bit) ----
+/* ---- LZMA SDK minimal declarations (ABI-compatible with LzmaDec.h) ----
  * LzmaDec.c is compiled separately (host mode) and linked in; it only needs
- * _memcpy from us. One-call LzmaDecode uses the caller's dest buffer as the
- * dictionary and allocates only the probs array via ISzAlloc (~12 KB). */
+ * _memcpy from us. */
 typedef unsigned char LZByte;
 typedef int           LzSRes;
-typedef unsigned int  LzSizeT;   /* 32-bit: size_t == unsigned int */
+#ifdef _WIN64
+typedef unsigned long long LzSizeT;
+#else
+typedef unsigned int  LzSizeT;
+#endif
 typedef struct LzISzAlloc {
-    void* (*Alloc)(void *p, unsigned long size);
+    void* (*Alloc)(void *p, SIZE_T_NT size);
     void  (*Free)(void *p, void *addr);
 } LzISzAlloc;
 #define LZMA_FINISH_END 1
@@ -224,7 +239,7 @@ LzSRes LzmaDecode(LZByte *dest, LzSizeT *destLen, const LZByte *src, LzSizeT *sr
 #define FILE_ATTRIBUTE_NORMAL 0x80
 #define PAGE_READWRITE 0x04
 #define PAGE_EXECUTE_READWRITE 0x40
-#define INVALID_HANDLE_VALUE ((HANDLE)(long)-1)
+#define INVALID_HANDLE_VALUE ((HANDLE)(UPTR)-1)
 #define FAKE_BASE 0x7B000000u
 #define SEARCH_BASE 0x7C000000u
 #define MAX_FILES 2048
@@ -280,13 +295,17 @@ typedef struct { const wchar_t *name; DWORD name_len; const unsigned char *data;
 static ARCENT g_files[MAX_FILES];
 static int g_nfiles = 0;
 
-/* Patcher-written config: packer finds g_cfg.magic in the image and writes
- * arch_va / arch_size right after it. */
+/* Patcher-written config. x86 CZB1 (va32,size32); x64 CZB2 (size32,va64). */
+#ifdef _WIN64
+typedef struct { DWORD magic; DWORD arch_size; unsigned long long arch_va; } ZBOX_CFG;
+EXPORTED ZBOX_CFG g_cfg = { 0x325A4243u, 0, 0 };
+#else
 typedef struct { DWORD magic; DWORD arch_va; DWORD arch_size; } ZBOX_CFG;
 EXPORTED ZBOX_CFG g_cfg = { 0x315A4243u, 0, 0 };
+#endif
 
 static void load_archive(const unsigned char *a, unsigned long arch_size){
-    if(g_cfg.magic != 0x315A4243u) return;
+    if(g_cfg.magic != 0x315A4243u && g_cfg.magic != 0x325A4243u) return;
     if(!a || arch_size < 12) return;
     if(a[0]!='7'||a[1]!='Z'||a[2]!='B'||a[3]!='A') return;
     DWORD count = *(const DWORD*)(a+4);
@@ -393,7 +412,7 @@ static VHSLOT g_vh[MAX_HANDLES];
 static void set_last_error(DWORD e){ if(api_SetLastError) api_SetLastError(e); }
 
 static VHSLOT *vh_slot(HANDLE h){
-    DWORD v = (DWORD)(unsigned long)h;
+    UPTR v = (UPTR)h;
     if(v >= FAKE_BASE && v < FAKE_BASE + MAX_HANDLES){
         VHSLOT *s = &g_vh[v - FAKE_BASE];
         return s->active ? s : 0;
@@ -401,7 +420,7 @@ static VHSLOT *vh_slot(HANDLE h){
     return 0;
 }
 
-static DWORD *iat_slot(DWORD exeBase, const char *dllName, const char *funcName){
+static UPTR *iat_slot(UPTR exeBase, const char *dllName, const char *funcName){
     IMAGE_DOS_HEADER *dos = (IMAGE_DOS_HEADER*)exeBase;
     if(dos->e_magic != 0x5A4D) return 0;
     BYTE *pe = (BYTE*)exeBase + dos->e_lfanew;
@@ -416,26 +435,36 @@ static DWORD *iat_slot(DWORD exeBase, const char *dllName, const char *funcName)
     for(; imp->name; imp++){
         if(stricmp_a((const char*)(exeBase + imp->name), dllName) != 0) continue;
         DWORD thunkRva = imp->origFirstThunk ? imp->origFirstThunk : imp->firstThunk;
+#ifdef _WIN64
+        unsigned long long *thunk = (unsigned long long*)(exeBase + thunkRva);
+        UPTR *iat = (UPTR*)(exeBase + imp->firstThunk);
+        for(int i=0; thunk[i]; i++){
+            if(thunk[i] & 0x8000000000000000ULL) continue;
+            IMAGE_IMPORT_BY_NAME *ibn = (IMAGE_IMPORT_BY_NAME*)(exeBase + (DWORD)thunk[i]);
+            if(stricmp_a((const char*)ibn->name, funcName)==0) return &iat[i];
+        }
+#else
         DWORD *thunk = (DWORD*)(exeBase + thunkRva);
-        DWORD *iat   = (DWORD*)(exeBase + imp->firstThunk);
+        UPTR *iat = (UPTR*)(exeBase + imp->firstThunk);
         for(int i=0; thunk[i]; i++){
             if(thunk[i] & 0x80000000) continue;
             IMAGE_IMPORT_BY_NAME *ibn = (IMAGE_IMPORT_BY_NAME*)(exeBase + thunk[i]);
             if(stricmp_a((const char*)ibn->name, funcName)==0) return &iat[i];
         }
+#endif
     }
     return 0;
 }
 
-static DWORD resolve_from_iat(DWORD exeBase, const char *dll, const char *fn){
-    DWORD *s = iat_slot(exeBase, dll, fn);
+static UPTR resolve_from_iat(UPTR exeBase, const char *dll, const char *fn){
+    UPTR *s = iat_slot(exeBase, dll, fn);
     return s ? *s : 0;
 }
 
 /* ---- host allocation: VirtualAlloc primary, NtAllocateVirtualMemory fallback ----
  * BGI EXEs import VirtualAlloc; zig-built test EXEs import NtAllocateVirtualMemory.
  * Resolving from the host IAT keeps the runtime freestanding (no CRT). */
-static void* alloc_buf(unsigned long size){
+static void* alloc_buf(SIZE_T_NT size){
     if(!size) return (void*)0;
     PFN_VirtualAlloc pVA = (PFN_VirtualAlloc)resolve_from_iat(g_exeBase, "KERNEL32.dll", "VirtualAlloc");
     if(pVA){
@@ -445,8 +474,8 @@ static void* alloc_buf(unsigned long size){
     PFN_NtAllocateVirtualMemory pNt = (PFN_NtAllocateVirtualMemory)resolve_from_iat(g_exeBase, "NTDLL.dll", "NtAllocateVirtualMemory");
     if(pNt){
         void *base = (void*)0;
-        unsigned long rsz = size;
-        long st = pNt((HANDLE)(long)-1 /*NtCurrentProcess*/, &base, 0, &rsz, 0x3000 /*MEM_COMMIT|MEM_RESERVE*/, PAGE_READWRITE);
+        SIZE_T_NT rsz = size;
+        long st = pNt((HANDLE)(UPTR)-1 /*NtCurrentProcess*/, &base, 0, &rsz, 0x3000 /*MEM_COMMIT|MEM_RESERVE*/, PAGE_READWRITE);
         if(st == 0) return base;   /* STATUS_SUCCESS */
     }
     return (void*)0;
@@ -457,7 +486,7 @@ static void free_buf(void *p){
     if(pVF){ pVF(p, 0, 0x8000 /*MEM_RELEASE*/); }
     /* NtFreeVirtualMemory fallback omitted; probs are small and one-shot. */
 }
-static void* my_alloc(void *p, unsigned long size){ (void)p; return alloc_buf(size); }
+static void* my_alloc(void *p, SIZE_T_NT size){ (void)p; return alloc_buf(size); }
 static void  my_free (void *p, void *addr){ (void)p; free_buf(addr); }
 static LzISzAlloc g_lzma_alloc = { my_alloc, my_free };
 
@@ -475,8 +504,8 @@ static unsigned long g_diag_gpa_calls = 0;              /* GetProcAddress call c
 #endif
 
 static void decompress_and_load(void){
-    if(g_cfg.magic != 0x315A4243u) return;
-    unsigned char *a = (unsigned char*)(unsigned long)g_cfg.arch_va;
+    if(g_cfg.magic != 0x315A4243u && g_cfg.magic != 0x325A4243u) return;
+    unsigned char *a = (unsigned char*)(UPTR)g_cfg.arch_va;
     unsigned long arch_size = g_cfg.arch_size;
     if(!a || arch_size < 16) return;
     if(a[0]=='7'&&a[1]=='Z'&&a[2]=='B'&&a[3]=='A'){   /* uncompressed */
@@ -560,14 +589,14 @@ static void write_diag(void){
 }
 #endif
 
-static void hook_slot(DWORD *slot, DWORD newFn, DWORD *saved){
+static void hook_slot(UPTR *slot, UPTR newFn, UPTR *saved){
     if(!slot) return;
     if(saved) *saved = *slot;
     if(api_VirtualProtect){
         DWORD oldp = 0;
-        api_VirtualProtect(slot, 4, PAGE_READWRITE, &oldp);
+        api_VirtualProtect(slot, sizeof(UPTR), PAGE_READWRITE, &oldp);
         *slot = newFn;
-        api_VirtualProtect(slot, 4, oldp, &oldp);
+        api_VirtualProtect(slot, sizeof(UPTR), oldp, &oldp);
     }else{
         *slot = newFn;
     }
@@ -610,14 +639,14 @@ static HANDLE NTAPI hook_CreateFileW(LPCWSTR name, DWORD access, DWORD share, LP
     if(idx >= 0){
         for(int i=0; i<MAX_HANDLES; i++) if(!g_vh[i].active){
             g_vh[i].active = 1; g_vh[i].fidx = idx; g_vh[i].pos = 0;
-            return (HANDLE)(DWORD)(FAKE_BASE + (unsigned)i);
+            return (HANDLE)(UPTR)(FAKE_BASE + (unsigned)i);
         }
     }
     return api_CreateFileW(name, access, share, sa, disp, flags, tmpl);
 }
 
 static BOOL NTAPI hook_ReadFile(HANDLE h, LPVOID buf, DWORD n, DWORD *rd, LPVOID ov){
-    DWORD v = (DWORD)(unsigned long)h;
+    UPTR v = (UPTR)h;
     if(v >= FAKE_BASE && v < FAKE_BASE + MAX_HANDLES){
         VHSLOT *s = &g_vh[v - FAKE_BASE];
         if(s->active){
@@ -635,7 +664,7 @@ static BOOL NTAPI hook_ReadFile(HANDLE h, LPVOID buf, DWORD n, DWORD *rd, LPVOID
 }
 
 static BOOL NTAPI hook_CloseHandle(HANDLE h){
-    DWORD v = (DWORD)(unsigned long)h;
+    UPTR v = (UPTR)h;
     if(v >= FAKE_BASE && v < FAKE_BASE + MAX_HANDLES){
         g_vh[v - FAKE_BASE].active = 0;
         return 1;
@@ -646,7 +675,7 @@ static BOOL NTAPI hook_CloseHandle(HANDLE h){
 /* The movie player rejects a handle unless GetFileType says FILE_TYPE_DISK.
  * A fake archive handle is not a kernel object, so answer it ourselves. */
 static DWORD NTAPI hook_GetFileType(HANDLE h){
-    DWORD v = (DWORD)(unsigned long)h;
+    UPTR v = (UPTR)h;
     if(v >= FAKE_BASE && v < FAKE_BASE + MAX_HANDLES){
         VHSLOT *s = &g_vh[v - FAKE_BASE];
         if(s->active) return FILE_TYPE_DISK;
@@ -662,7 +691,7 @@ static DWORD NTAPI hook_GetFileType(HANDLE h){
  * The returned section is real, so MapViewOfFile needs no hook. Named
  * sections and failures fall through to the real function. */
 static HANDLE NTAPI cfm_ram(HANDLE hFile, LPVOID sa, DWORD maxHi, DWORD maxLo, const void *name){
-    DWORD v = (DWORD)(unsigned long)hFile;
+    UPTR v = (UPTR)hFile;
     if(v < FAKE_BASE || v >= FAKE_BASE + MAX_HANDLES || name) return 0;
     VHSLOT *s = &g_vh[v - FAKE_BASE];
     if(!s || !s->active) return 0;
@@ -833,7 +862,7 @@ static HANDLE NTAPI hook_FindFirstFileW(LPCWSTR pat, FIND_DATA *fd){
             DWORD blen = alen - start; if(blen > 259) blen = 259;
             for(DWORD i=0; i<blen; i++) fd->cFileName[i] = an[start+i];
             fd->cFileName[blen] = 0;
-            return (HANDLE)(DWORD)(SEARCH_BASE + (unsigned)idx);
+            return (HANDLE)(UPTR)(SEARCH_BASE + (unsigned)idx);
         }
     }
     if(api_FindFirstFileW) return api_FindFirstFileW(pat, fd);
@@ -842,7 +871,7 @@ static HANDLE NTAPI hook_FindFirstFileW(LPCWSTR pat, FIND_DATA *fd){
 }
 
 static BOOL NTAPI hook_FindNextFileW(HANDLE h, FIND_DATA *fd){
-    DWORD v = (DWORD)(unsigned long)h;
+    UPTR v = (UPTR)h;
     if(v >= SEARCH_BASE && v < SEARCH_BASE + MAX_FILES){
         set_last_error(ERROR_NO_MORE_FILES);
         return 0;
@@ -853,7 +882,7 @@ static BOOL NTAPI hook_FindNextFileW(HANDLE h, FIND_DATA *fd){
 }
 
 static BOOL NTAPI hook_FindClose(HANDLE h){
-    DWORD v = (DWORD)(unsigned long)h;
+    UPTR v = (UPTR)h;
     if(v >= SEARCH_BASE && v < SEARCH_BASE + MAX_FILES) return 1;
     if(api_FindClose) return api_FindClose(h);
     return 0;
@@ -940,38 +969,56 @@ static void ntlog_flush(void){
 /* Locate ntdll.dll's base by walking the PEB loader data and testing each
  * module's export table for NtCreateFile. Parsing LDR_DATA_TABLE_ENTRY names
  * is fragile across Wine/Windows builds; the export scan is robust. */
-static DWORD export_addr(DWORD base, const char *fn);   /* fwd decl (defined below) */
-static DWORD ntdll_base(void){
-    DWORD peb;
+static UPTR export_addr(UPTR base, const char *fn);   /* fwd decl (defined below) */
+static UPTR ntdll_base(void){
+    UPTR peb;
+#ifdef _WIN64
+    __asm__ __volatile__("mov %%gs:0x60, %0" : "=r"(peb));
+#else
     __asm__ __volatile__("mov %%fs:0x30, %0" : "=r"(peb));
+#endif
 #ifdef ZBOX_DEBUG
-    ntlog_hex("peb", peb);
+    ntlog_hex("peb", (unsigned long)peb);
 #endif
     if(!peb) return 0;
-    DWORD ldr = *(DWORD*)(peb + 0x0C);            /* PEB.Ldr */
+#ifdef _WIN64
+    UPTR ldr = *(UPTR*)(peb + 0x18);              /* PEB.Ldr */
+    if(!ldr) return 0;
+    UPTR head = ldr + 0x10;                       /* InLoadOrderModuleList */
+    UPTR entry = *(UPTR*)head;
+    int guard = 0;
+    while(entry && entry != head && guard < 64){
+        UPTR base = *(UPTR*)(entry + 0x30);       /* DllBase */
+        if(base && export_addr(base, "NtCreateFile")) return base;
+        entry = *(UPTR*)entry;
+        guard++;
+    }
+#else
+    UPTR ldr = *(UPTR*)(peb + 0x0C);              /* PEB.Ldr */
 #ifdef ZBOX_DEBUG
-    ntlog_hex("ldr", ldr);
+    ntlog_hex("ldr", (unsigned long)ldr);
 #endif
     if(!ldr) return 0;
-    DWORD head = ldr + 0x0C;                      /* InLoadOrderModuleList */
-    DWORD entry = *(DWORD*)head;
+    UPTR head = ldr + 0x0C;                       /* InLoadOrderModuleList */
+    UPTR entry = *(UPTR*)head;
 #ifdef ZBOX_DEBUG
-    ntlog_hex("head", head); ntlog_hex("entry0", entry);
+    ntlog_hex("head", (unsigned long)head); ntlog_hex("entry0", (unsigned long)entry);
 #endif
     int guard = 0;
     while(entry && entry != head && guard < 64){
-        DWORD base = *(DWORD*)(entry + 0x18);     /* DllBase */
+        UPTR base = *(UPTR*)(entry + 0x18);       /* DllBase */
 #ifdef ZBOX_DEBUG
-        { char b[40]; int k=0; const char *t="entry base"; while(*t){b[k++]=*t++;} b[k]=0; ntlog(b); ntlog_hex("  ", 0); ntlog_hex("base", base); }
-        DWORD ea = base ? export_addr(base, "NtCreateFile") : 0;
-        ntlog_hex("  NtCreateFile@", ea);
+        { char b[40]; int k=0; const char *t="entry base"; while(*t){b[k++]=*t++;} b[k]=0; ntlog(b); ntlog_hex("  ", 0); ntlog_hex("base", (unsigned long)base); }
+        UPTR ea = base ? export_addr(base, "NtCreateFile") : 0;
+        ntlog_hex("  NtCreateFile@", (unsigned long)ea);
         if(ea) return base;
 #else
         if(base && export_addr(base, "NtCreateFile")) return base;
 #endif
-        entry = *(DWORD*)entry;                   /* Flink */
+        entry = *(UPTR*)entry;
         guard++;
     }
+#endif
 #ifdef ZBOX_DEBUG
     ntlog("WALK_DONE_NOT_FOUND\n");
 #endif
@@ -979,7 +1026,7 @@ static DWORD ntdll_base(void){
 }
 
 /* Resolve an exported function's address in a loaded PE module. */
-static DWORD export_addr(DWORD base, const char *fn){
+static UPTR export_addr(UPTR base, const char *fn){
     if(!base) return 0;
     IMAGE_DOS_HEADER *dos = (IMAGE_DOS_HEADER*)base;
     if(dos->e_magic != 0x5A4D) return 0;
@@ -1012,45 +1059,87 @@ static void nt_log_mpg(char api, const wchar_t *path, DWORD plen, ULONG_NT acces
 
 /* Install a 5-byte inline hook: target -> detour. *orig gets the trampoline.
  * Returns 1 on success, 0 if skipped (unexpected prologue / no alloc). */
-static int install_hook(DWORD target, DWORD detour, DWORD *orig){
-    diag_str("a", 1);   /* DIAG: install_hook entry */
-    if(!target || !detour || !orig) return 0;
-    if(((BYTE*)target)[0] != 0xB8) return 0;      /* not "mov eax,imm32"; skip */
-    diag_str("b", 1);   /* DIAG: prologue ok */
+static BYTE *alloc_near(UPTR target, unsigned size){
     PFN_VirtualAlloc pVA = (PFN_VirtualAlloc)resolve_from_iat(g_exeBase, "KERNEL32.dll", "VirtualAlloc");
+    PFN_VirtualFree pVF = (PFN_VirtualFree)resolve_from_iat(g_exeBase, "KERNEL32.dll", "VirtualFree");
     if(!pVA) return 0;
-    diag_str("c", 1);   /* DIAG: VirtualAlloc resolved */
-    BYTE *tramp = (BYTE*)pVA(0, 64, 0x3000 /*MEM_COMMIT|MEM_RESERVE*/, 0x40 /*RWX*/);
+    UPTR page = target & ~(UPTR)0xFFFF;
+    for(int step = 0; step < 0x2000; step++){
+        UPTR cand0 = page + ((UPTR)step << 16);
+        UPTR cand1 = (page > ((UPTR)step << 16)) ? page - ((UPTR)step << 16) : 0;
+        UPTR cands[2]; cands[0]=cand0; cands[1]=cand1;
+        for(int k=0; k<2; k++){
+            if(!cands[k] || cands[k] < 0x10000) continue;
+            BYTE *p = (BYTE*)pVA((LPVOID)cands[k], size, 0x3000, 0x40);
+            if(!p) continue;
+            long long rel = (long long)(UPTR)p - (long long)target;
+            if(rel >= -0x70000000LL && rel <= 0x70000000LL) return p;
+            if(pVF) pVF(p, 0, 0x8000);
+        }
+    }
+    return (BYTE*)pVA((LPVOID)0, size, 0x3000, 0x40);
+}
+
+/* Install an inline hook: target -> detour. *orig gets the trampoline.
+ * x86: 5-byte E9 over "mov eax,imm32" ntdll stubs.
+ * x64: 5-byte E9 over "mov r10,rcx; mov eax,imm32" (8 stolen) when near. */
+static int install_hook(UPTR target, UPTR detour, UPTR *orig){
+    diag_str("a", 1);
+    if(!target || !detour || !orig) return 0;
+    BYTE *t = (BYTE*)target;
+    int stolen = 0;
+#ifdef _WIN64
+    if(t[0]==0x4C && t[1]==0x8B && t[2]==0xD1 && t[3]==0xB8) stolen = 8;
+    else if(t[0]==0xB8) stolen = 5;
+    else return 0;
+#else
+    if(t[0] != 0xB8) return 0;
+    stolen = 5;
+#endif
+    diag_str("b", 1);
+    BYTE *tramp = alloc_near(target, 64);
     if(!tramp) return 0;
-    diag_str("d", 1);   /* DIAG: trampoline allocated */
-    memcpy(tramp, (void*)target, 5);              /* copy "mov eax,imm32" */
-    tramp[5] = 0xE9;                              /* jmp back to target+5 */
-    *(DWORD*)(tramp+6) = (target + 5) - ((DWORD)tramp + 10);
-    diag_str("e", 1);   /* DIAG: trampoline built */
-    diag_hex("VP", (unsigned long)(unsigned int)(size_t)api_VirtualProtect);
-    diag_hex("TGT", (unsigned long)(unsigned int)(size_t)target);
-    diag_sp("spE");
-    /* PAGE_EXECUTE_READWRITE: NtCreateFile and NtProtectVirtualMemory live on
-     * the same 4KB page in wine ntdll. PAGE_READWRITE strips execute, so the
-     * syscall stub currently running on that page becomes NX and wine aborts
-     * (misreported as stack overflow on the wow64 unix stack). */
+    diag_str("d", 1);
+    memcpy(tramp, (void*)target, (unsigned)stolen);
+#ifdef _WIN64
+    {
+        long long back_rel = (long long)(target + (UPTR)stolen) - (long long)(UPTR)(tramp + stolen + 5);
+        if(back_rel < -0x80000000LL || back_rel > 0x7FFFFFFFLL){
+            tramp[stolen]=0xFF; tramp[stolen+1]=0x25;
+            tramp[stolen+2]=tramp[stolen+3]=tramp[stolen+4]=tramp[stolen+5]=0;
+            *(unsigned long long*)(tramp+stolen+6) = target + (UPTR)stolen;
+        } else {
+            tramp[stolen]=0xE9;
+            *(DWORD*)(tramp+stolen+1)=(DWORD)back_rel;
+        }
+    }
+    long long fwd_rel = (long long)detour - (long long)(target + 5);
+    if(fwd_rel < -0x80000000LL || fwd_rel > 0x7FFFFFFFLL) return 0;
+    int patch_len = stolen > 5 ? stolen : 5;
+#else
+    tramp[5]=0xE9;
+    *(DWORD*)(tramp+6)=(DWORD)((target + 5) - ((UPTR)tramp + 10));
+    int patch_len = 5;
+    long long fwd_rel = (long long)detour - (long long)(target + 5);
+#endif
+    diag_str("e", 1);
     {
         DWORD oldp=0;
         if(api_VirtualProtect)
-            api_VirtualProtect((LPVOID)target, 5, PAGE_EXECUTE_READWRITE, &oldp);
-        diag_sp("spF");
-        diag_str("f", 1);   /* DIAG: target unprotected */
-        ((BYTE*)target)[0] = 0xE9;
-        *(DWORD*)((BYTE*)target+1) = detour - (target + 5);
+            api_VirtualProtect((LPVOID)target, (SIZE_T_NT)patch_len, PAGE_EXECUTE_READWRITE, &oldp);
+        diag_str("f", 1);
+        t[0]=0xE9;
+        *(DWORD*)(t+1)=(DWORD)fwd_rel;
+        for(int i=5; i<stolen; i++) t[i]=0x90;
         if(api_VirtualProtect)
-            api_VirtualProtect((LPVOID)target, 5, oldp ? oldp : PAGE_EXECUTE_READWRITE, &oldp);
+            api_VirtualProtect((LPVOID)target, (SIZE_T_NT)patch_len, oldp ? oldp : PAGE_EXECUTE_READWRITE, &oldp);
     }
-    diag_str("g", 1);   /* DIAG: hook written, protected */
+    diag_str("g", 1);
     PFN_FlushInstructionCache pFIC = (PFN_FlushInstructionCache)resolve_from_iat(g_exeBase, "KERNEL32.dll", "FlushInstructionCache");
-    if(pFIC) pFIC(0, (LPVOID)target, 5);
-    diag_str("h", 1);   /* DIAG: flushed */
-    *orig = (DWORD)tramp;
-    diag_str("i", 1);   /* DIAG: install_hook done */
+    if(pFIC) pFIC((HANDLE)0, (LPCVOID)target, (SIZE_T_NT)patch_len);
+    diag_str("h", 1);
+    *orig = (UPTR)tramp;
+    diag_str("i", 1);
     return 1;
 }
 
@@ -1086,7 +1175,7 @@ static int nt_is_write(ULONG_NT access){
 static HANDLE nt_fake_open(int idx){
     for(int i=0; i<MAX_HANDLES; i++) if(!g_vh[i].active){
         g_vh[i].active = 1; g_vh[i].fidx = idx; g_vh[i].pos = 0;
-        return (HANDLE)(unsigned long)(FAKE_BASE + (unsigned)i);
+        return (HANDLE)(UPTR)(FAKE_BASE + (unsigned)i);
     }
     return 0;
 }
@@ -1586,9 +1675,9 @@ static NTSTATUS NTAPI hook_NtDeviceIoControlFile(HANDLE h, HANDLE ev, PVOID_NT a
 /* Install all Nt hooks. Each is skipped independently if its prologue is
  * unexpected or resolution fails (safe fallback = current behaviour). */
 static void install_nt_hooks(void){
-    DWORD nt = ntdll_base();
+    UPTR nt = ntdll_base();
 #ifdef ZBOX_DEBUG
-    ntlog_hex("ntdll_base", nt);
+    ntlog_hex("ntdll_base", (unsigned long)nt);
     if(!nt){ ntlog("NTDLL_BASE_FAILED\n"); ntlog_flush(); return; }
 #endif
     if(!nt) return;
@@ -1597,30 +1686,30 @@ static void install_nt_hooks(void){
     diag_sp("spNt");
     diag_esp("Nt");
     write_prog(46);  /* ntdll found, entering hook loop */
-    struct { const char *name; DWORD *real; DWORD detour; } hooks[] = {
-        { "NtCreateFile",              &real_NtCreateFile,              (DWORD)hook_NtCreateFile },
-        { "NtOpenFile",                &real_NtOpenFile,                (DWORD)hook_NtOpenFile },
-        { "NtClose",                   &real_NtClose,                   (DWORD)hook_NtClose },
-        { "NtReadFile",                &real_NtReadFile,                (DWORD)hook_NtReadFile },
-        { "NtQueryInformationFile",    &real_NtQueryInformationFile,    (DWORD)hook_NtQueryInformationFile },
-        { "NtSetInformationFile",      &real_NtSetInformationFile,      (DWORD)hook_NtSetInformationFile },
-        { "NtQueryAttributesFile",     &real_NtQueryAttributesFile,     (DWORD)hook_NtQueryAttributesFile },
-        { "NtQueryFullAttributesFile", &real_NtQueryFullAttributesFile, (DWORD)hook_NtQueryFullAttributesFile },
-        { "NtCreateSection",           &real_NtCreateSection,           (DWORD)hook_NtCreateSection },
-        { "NtFlushBuffersFile",        &real_NtFlushBuffersFile,        (DWORD)hook_NtFlushBuffersFile },
-        { "NtQueryVolumeInformationFile", &real_NtQueryVolumeInformationFile, (DWORD)hook_NtQueryVolumeInformationFile },
+    struct { const char *name; UPTR *real; UPTR detour; } hooks[] = {
+        { "NtCreateFile",              &real_NtCreateFile,              (UPTR)hook_NtCreateFile },
+        { "NtOpenFile",                &real_NtOpenFile,                (UPTR)hook_NtOpenFile },
+        { "NtClose",                   &real_NtClose,                   (UPTR)hook_NtClose },
+        { "NtReadFile",                &real_NtReadFile,                (UPTR)hook_NtReadFile },
+        { "NtQueryInformationFile",    &real_NtQueryInformationFile,    (UPTR)hook_NtQueryInformationFile },
+        { "NtSetInformationFile",      &real_NtSetInformationFile,      (UPTR)hook_NtSetInformationFile },
+        { "NtQueryAttributesFile",     &real_NtQueryAttributesFile,     (UPTR)hook_NtQueryAttributesFile },
+        { "NtQueryFullAttributesFile", &real_NtQueryFullAttributesFile, (UPTR)hook_NtQueryFullAttributesFile },
+        { "NtCreateSection",           &real_NtCreateSection,           (UPTR)hook_NtCreateSection },
+        { "NtFlushBuffersFile",        &real_NtFlushBuffersFile,        (UPTR)hook_NtFlushBuffersFile },
+        { "NtQueryVolumeInformationFile", &real_NtQueryVolumeInformationFile, (UPTR)hook_NtQueryVolumeInformationFile },
     };
     int n = (int)(sizeof(hooks)/sizeof(hooks[0]));
     for(int i=0; i<n; i++){
         write_prog(46+i);   /* always-on: start of hook i */
-        DWORD addr = export_addr(nt, hooks[i].name);
+        UPTR addr = export_addr(nt, hooks[i].name);
         write_prog(66+i);   /* after export_addr of hook i */
 #ifdef ZBOX_DEBUG
         {
             char nm[40]; int k=0; const char *h2=hooks[i].name;
             while(h2[k] && k<30){ nm[k]=h2[k]; k++; } nm[k]=0;
             ntlog(nm);
-            ntlog_hex("  addr", addr);
+            ntlog_hex("  addr", (unsigned long)addr);
             if(addr){
                 unsigned char fb = ((unsigned char*)addr)[0];
                 ntlog_hex("  firstbyte", fb);
@@ -1666,7 +1755,7 @@ static void write_ovf(void){
 EXPORTED DWORD NTAPI zbox_tls_cb(void *hDllHandle, DWORD reason, void *reserved){
     (void)reserved;
     if(reason != 1) return 0;
-    DWORD exeBase = (DWORD)hDllHandle;
+    UPTR exeBase = (UPTR)hDllHandle;
     g_exeBase = exeBase;
     api_CreateFileW = (PFN_CreateFileW)resolve_from_iat(exeBase, "KERNEL32.dll", "CreateFileW");
     api_ReadFile    = (PFN_ReadFile)   resolve_from_iat(exeBase, "KERNEL32.dll", "ReadFile");
@@ -1695,25 +1784,25 @@ EXPORTED DWORD NTAPI zbox_tls_cb(void *hDllHandle, DWORD reason, void *reserved)
     write_marker();
     write_prog(3);   /* marker done */
 #endif
-    DWORD *cfw_slot = iat_slot(exeBase, "KERNEL32.dll", "CreateFileW");
-    hook_slot(cfw_slot, (DWORD)hook_CreateFileW, (DWORD*)&api_CreateFileW);
+    UPTR *cfw_slot = iat_slot(exeBase, "KERNEL32.dll", "CreateFileW");
+    hook_slot(cfw_slot, (UPTR)hook_CreateFileW, (UPTR*)&api_CreateFileW);
 #ifdef ZBOX_DEBUG
-    g_diag_cfw_readback = cfw_slot ? *cfw_slot : 0;   /* confirm hook landed */
+    g_diag_cfw_readback = cfw_slot ? (unsigned long)*cfw_slot : 0;   /* confirm hook landed */
     write_prog(4);   /* CreateFileW hooked */
 #endif
-    hook_slot(iat_slot(exeBase, "KERNEL32.dll", "ReadFile"),    (DWORD)hook_ReadFile,    (DWORD*)&api_ReadFile);
-    hook_slot(iat_slot(exeBase, "KERNEL32.dll", "CloseHandle"), (DWORD)hook_CloseHandle, (DWORD*)&api_CloseHandle);
-    hook_slot(iat_slot(exeBase, "KERNEL32.dll", "GetFileSize"),        (DWORD)hook_GetFileSize,        (DWORD*)&api_GetFileSize);
-    hook_slot(iat_slot(exeBase, "KERNEL32.dll", "SetFilePointer"),     (DWORD)hook_SetFilePointer,     (DWORD*)&api_SetFilePointer);
-    hook_slot(iat_slot(exeBase, "KERNEL32.dll", "SetFilePointerEx"),   (DWORD)hook_SetFilePointerEx,   (DWORD*)&api_SetFilePointerEx);
-    hook_slot(iat_slot(exeBase, "KERNEL32.dll", "GetFileAttributesW"), (DWORD)hook_GetFileAttributesW, (DWORD*)&api_GetFileAttributesW);
-    hook_slot(iat_slot(exeBase, "KERNEL32.dll", "FindFirstFileW"),     (DWORD)hook_FindFirstFileW,     (DWORD*)&api_FindFirstFileW);
-    hook_slot(iat_slot(exeBase, "KERNEL32.dll", "FindFirstFileExW"),   (DWORD)hook_FindFirstFileExW,   (DWORD*)&api_FindFirstFileExW);
-    hook_slot(iat_slot(exeBase, "KERNEL32.dll", "FindNextFileW"),      (DWORD)hook_FindNextFileW,      (DWORD*)&api_FindNextFileW);
-    hook_slot(iat_slot(exeBase, "KERNEL32.dll", "FindClose"),          (DWORD)hook_FindClose,          (DWORD*)&api_FindClose);
-    hook_slot(iat_slot(exeBase, "KERNEL32.dll", "CreateFileMappingW"), (DWORD)hook_CreateFileMappingW, (DWORD*)&api_CreateFileMappingW);
-    hook_slot(iat_slot(exeBase, "KERNEL32.dll", "CreateFileMappingA"), (DWORD)hook_CreateFileMappingA, (DWORD*)&api_CreateFileMappingA);
-    hook_slot(iat_slot(exeBase, "KERNEL32.dll", "GetFileType"),         (DWORD)hook_GetFileType,         (DWORD*)&api_GetFileType);
+    hook_slot(iat_slot(exeBase, "KERNEL32.dll", "ReadFile"),    (UPTR)hook_ReadFile,    (UPTR*)&api_ReadFile);
+    hook_slot(iat_slot(exeBase, "KERNEL32.dll", "CloseHandle"), (UPTR)hook_CloseHandle, (UPTR*)&api_CloseHandle);
+    hook_slot(iat_slot(exeBase, "KERNEL32.dll", "GetFileSize"),        (UPTR)hook_GetFileSize,        (UPTR*)&api_GetFileSize);
+    hook_slot(iat_slot(exeBase, "KERNEL32.dll", "SetFilePointer"),     (UPTR)hook_SetFilePointer,     (UPTR*)&api_SetFilePointer);
+    hook_slot(iat_slot(exeBase, "KERNEL32.dll", "SetFilePointerEx"),   (UPTR)hook_SetFilePointerEx,   (UPTR*)&api_SetFilePointerEx);
+    hook_slot(iat_slot(exeBase, "KERNEL32.dll", "GetFileAttributesW"), (UPTR)hook_GetFileAttributesW, (UPTR*)&api_GetFileAttributesW);
+    hook_slot(iat_slot(exeBase, "KERNEL32.dll", "FindFirstFileW"),     (UPTR)hook_FindFirstFileW,     (UPTR*)&api_FindFirstFileW);
+    hook_slot(iat_slot(exeBase, "KERNEL32.dll", "FindFirstFileExW"),   (UPTR)hook_FindFirstFileExW,   (UPTR*)&api_FindFirstFileExW);
+    hook_slot(iat_slot(exeBase, "KERNEL32.dll", "FindNextFileW"),      (UPTR)hook_FindNextFileW,      (UPTR*)&api_FindNextFileW);
+    hook_slot(iat_slot(exeBase, "KERNEL32.dll", "FindClose"),          (UPTR)hook_FindClose,          (UPTR*)&api_FindClose);
+    hook_slot(iat_slot(exeBase, "KERNEL32.dll", "CreateFileMappingW"), (UPTR)hook_CreateFileMappingW, (UPTR*)&api_CreateFileMappingW);
+    hook_slot(iat_slot(exeBase, "KERNEL32.dll", "CreateFileMappingA"), (UPTR)hook_CreateFileMappingA, (UPTR*)&api_CreateFileMappingA);
+    hook_slot(iat_slot(exeBase, "KERNEL32.dll", "GetFileType"),         (UPTR)hook_GetFileType,         (UPTR*)&api_GetFileType);
     write_prog(45);  /* about to install Nt hooks */
 #ifdef ZBOX_DEBUG
     /* Open the diag handle BEFORE the Nt hooks go in (CreateFileW is safe now). */
