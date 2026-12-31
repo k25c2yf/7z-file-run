@@ -16,6 +16,20 @@ if errorlevel 1 (
     exit /b 1
 )
 
+REM winlibs toolchains ship lib/default-manifest.o, which the gcc link spec
+REM auto-links via if-exists and collides with our gui.manifest (RT_MANIFEST
+REM id 1): ".rsrc merge failure: multiple non-default manifests"
+REM (binutils bug ld/34362; no linker flag suppresses it).
+REM Rename it once so only our complete gui.manifest is embedded.
+if exist "%USERPROFILE%\tools\mingw64\x86_64-w64-mingw32\lib\default-manifest.o" (
+    ren "%USERPROFILE%\tools\mingw64\x86_64-w64-mingw32\lib\default-manifest.o" default-manifest.o.disabled
+    echo [build_gui] disabled toolchain default-manifest.o - x64
+)
+if exist "%USERPROFILE%\tools\mingw32\i686-w64-mingw32\lib\default-manifest.o" (
+    ren "%USERPROFILE%\tools\mingw32\i686-w64-mingw32\lib\default-manifest.o" default-manifest.o.disabled
+    echo [build_gui] disabled toolchain default-manifest.o - x86
+)
+
 if "%ARCH%"=="x86" (
     set "PATH=%USERPROFILE%\tools\mingw32\bin;%PATH%"
     set CC=gcc
