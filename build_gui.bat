@@ -70,6 +70,11 @@ if not exist "%~dp0THIRD_PARTY_7ZIP.txt" (
     exit /b 1
 )
 echo 73 RCDATA "%SRC%THIRD_PARTY_7ZIP.txt" >> "%~dp0gui_res.rc"
+if not exist "%~dp0onramadv\rt2_release.dll" (
+    echo ERROR: %~dp0onramadv\rt2_release.dll missing - build the ONRAMADV runtime or copy it from the dev box
+    exit /b 1
+)
+echo 80 RCDATA "%SRC%onramadv/rt2_release.dll" >> "%~dp0gui_res.rc"
 if not exist "%~dp0gui_icon.ico" (
     echo ERROR: %~dp0gui_icon.ico missing
     exit /b 1

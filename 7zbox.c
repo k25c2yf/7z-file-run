@@ -651,9 +651,13 @@ static int build_stage_from_manifest(const char *manifest, const char *stage_dir
 }
 #endif
 
+#include "onramadv_pack.c"
+
 static int cmd_pack(int argc, char **argv) {
     const char *main_exe = NULL, *folder = NULL, *out = NULL, *loader = NULL;
     const char *manifest = NULL;
+    const char *onramadv_rt = NULL;
+    int onramadv = 0;
     uint32_t flags = 0;
     int level = 9;
     int no_aslr = 0;
@@ -663,6 +667,8 @@ static int cmd_pack(int argc, char **argv) {
         else if (!strcmp(argv[i], "--manifest") && i + 1 < argc) manifest = argv[++i];
         else if (!strcmp(argv[i], "--delete-on-exit")) flags |= FLAG_DELETE_ON_EXIT;
         else if (!strcmp(argv[i], "--onram")) flags |= FLAG_ONRAM;
+        else if (!strcmp(argv[i], "--onramadv")) onramadv = 1;
+        else if (!strcmp(argv[i], "--onramadv-runtime") && i + 1 < argc) { onramadv_rt = argv[++i]; onramadv = 1; }
         else if (!strcmp(argv[i], "--no-aslr")) no_aslr = 1;
         else if (!strcmp(argv[i], "--extract") && i + 1 < argc) {
             const char *mode = argv[++i];
@@ -678,10 +684,18 @@ static int cmd_pack(int argc, char **argv) {
         }
     }
     if (!main_exe || !out || (!folder && !manifest)) {
-        fprintf(stderr, "usage: 7zbox pack <main.exe> <folder|--manifest <file>> -o <out.exe> --loader <loader.exe> [--delete-on-exit] [--onram] [--no-aslr] [--extract once|always|hash] [--level N]\n");
+        fprintf(stderr, "usage: 7zbox pack <main.exe> <folder|--manifest <file>> -o <out.exe> [--loader <loader.exe> | --onramadv --onramadv-runtime <rt2.dll>] [--delete-on-exit] [--onram] [--no-aslr] [--extract once|always|hash] [--level N]\n");
         return 2;
     }
-    if (!loader) {
+    if (onramadv && !onramadv_rt) {
+        fprintf(stderr, "error: --onramadv requires --onramadv-runtime <rt2.dll>\n");
+        return 2;
+    }
+    if (onramadv && (flags & FLAG_ONRAM)) {
+        fprintf(stderr, "error: --onramadv and --onram are mutually exclusive\n");
+        return 2;
+    }
+    if (!loader && !onramadv) {
         fprintf(stderr, "error: --loader <path> is required (M2: loader stub is the outer PE)\n");
         return 2;
     }
@@ -725,6 +739,26 @@ static int cmd_pack(int argc, char **argv) {
         }
         del_file(manifest);   /* one-shot: the GUI's temp manifest is consumed */
         folder = stage_dir;
+    }
+
+    /* ONRAMADV mode: the main exe becomes the outer PE with the runtime
+     * injected (TLS callback -> in-memory VFS -> original EP in-process).
+     * No loader, no 7z archive. The folder is walked directly for the
+     * 7ZBA archive embedded in the .7zrt section. */
+    if (onramadv) {
+        if (getenv("ZBOX_DEBUG"))
+            fprintf(stderr, "onramadv: main=[%s] rt=[%s] folder=[%s] out=[%s]\n",
+                    main_exe, onramadv_rt, folder, out);
+        int orc = oap_pack(main_exe, onramadv_rt, out, folder, 0);
+        if (stage_dir) {
+#ifdef _WIN32
+            { wchar_t ws[MAX_PATH * 2]; if (utf8_to_wide(ws, MAX_PATH * 2, stage_dir) == 0) del_tree_w(ws); }
+#else
+            { char c[1024]; snprintf(c, sizeof c, "rm -rf \"%s\"", stage_dir); if (system(c)) {} }
+#endif
+            free(stage_dir);
+        }
+        return orc;
     }
 
     /* stage main exe into the folder as __7zbox_main.exe */
@@ -958,7 +992,7 @@ static int cmd_info(int argc, char **argv) {
 int main(int argc, char **argv) {
     if (argc < 2) {
         fprintf(stderr, "7zbox — EVB-style EXE packer (M2)\n"
-                        "usage: 7zbox pack <main.exe> <folder|--manifest <file>> -o <out.exe> --loader <loader.exe> [--delete-on-exit] [--onram] [--no-aslr] [--level N]\n"
+                        "usage: 7zbox pack <main.exe> <folder|--manifest <file>> -o <out.exe> [--loader <loader.exe> | --onramadv --onramadv-runtime <rt2.dll>] [--delete-on-exit] [--onram] [--no-aslr] [--level N]\n"
                         "       7zbox info <out.exe>\n");
         return 2;
     }

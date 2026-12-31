@@ -88,6 +88,7 @@ enum {
     S_OPT_ONRAM, S_OPT_DEL, S_OPT_NOASLR, S_BTN_OK, S_CANCEL, S_RENAME,
     S_HELP_TEXT, S_ABOUT_TEXT,
     S_CLEARALL, S_CONFIRM_CLEAR,
+    S_OPT_ONRAMADV, S_WARN_ONRAMADV64,
     S_COUNT
 };
 
@@ -126,6 +127,8 @@ static const wchar_t *g_str[3][S_COUNT] = {
         L"(c) k25c2yf - MITNC-1.0",
         L"Clear all",
         L"Remove all %d file(s) from the list?",
+        L"ONRAMADV (in-process, no loader)",
+        L"ONRAMADV requires a 32-bit main EXE.\nThe selected file is 64-bit.",
     },
     { /* Traditional Chinese */
         L"7zBox - 將檔案封包成單一 EXE",
@@ -158,6 +161,8 @@ static const wchar_t *g_str[3][S_COUNT] = {
         L"(c) k25c2yf - MITNC-1.0",
         L"全部清除",
         L"確定要清除全部 %d 個檔案？",
+        L"ONRAMADV（進程內、不用 loader）",
+        L"ONRAMADV 需要 32-bit 主程序。\n所選檔案係 64-bit。",
     },
     { /* Simplified Chinese */
         L"7zBox - 将文件封包成单一 EXE",
@@ -190,6 +195,8 @@ static const wchar_t *g_str[3][S_COUNT] = {
         L"(c) k25c2yf - MITNC-1.0",
         L"全部清除",
         L"确定要清除全部 %d 个文件？",
+        L"ONRAMADV（进程内、不用 loader）",
+        L"ONRAMADV 需要 32-bit 主程序。\n所选文件是 64-bit。",
     },
 };
 
@@ -214,7 +221,7 @@ static HWND g_hClearAll = NULL;
 /* file-options dialog state */
 static int g_opt_level = 9;    /* 0..9 */
 static int g_opt_extract = 0;  /* 0=once 1=always 2=hash */
-static int g_opt_onram = 0, g_opt_del = 0, g_opt_noaslr = 0;
+static int g_opt_onram = 0, g_opt_del = 0, g_opt_noaslr = 0, g_opt_onramadv = 0;
 
 /* ---- small helpers ---- */
 
@@ -705,9 +712,10 @@ static int prompt_run(const wchar_t *title, const wchar_t *label,
 #define IDC_O_ONRAM   1103
 #define IDC_O_DEL     1104
 #define IDC_O_NOASLR  1105
+#define IDC_O_ONRAMADV 1106
 
 static HWND g_opt_hLevel = NULL, g_opt_hExtract = NULL;
-static HWND g_opt_hOnram = NULL, g_opt_hDel = NULL, g_opt_hNoaslr = NULL;
+static HWND g_opt_hOnram = NULL, g_opt_hDel = NULL, g_opt_hNoaslr = NULL, g_opt_hOnramadv = NULL;
 
 static LRESULT CALLBACK OptProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
@@ -720,6 +728,7 @@ static LRESULT CALLBACK OptProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             g_opt_onram = IsDlgButtonChecked(h, IDC_O_ONRAM) == BST_CHECKED;
             g_opt_del   = IsDlgButtonChecked(h, IDC_O_DEL) == BST_CHECKED;
             g_opt_noaslr = IsDlgButtonChecked(h, IDC_O_NOASLR) == BST_CHECKED;
+            g_opt_onramadv = IsDlgButtonChecked(h, IDC_O_ONRAMADV) == BST_CHECKED;
             g_modal_done = 1;
             DestroyWindow(h);
             return 0;
@@ -729,6 +738,14 @@ static LRESULT CALLBACK OptProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             DestroyWindow(h);
             return 0;
         }
+        /* ONRAM and ONRAMADV are two different zero-extraction technologies
+         * and are mutually exclusive: uncheck the other when one is checked. */
+        if (LOWORD(wp) == IDC_O_ONRAMADV &&
+            IsDlgButtonChecked(h, IDC_O_ONRAMADV) == BST_CHECKED)
+            SendMessageW(GetDlgItem(h, IDC_O_ONRAM), BM_SETCHECK, BST_UNCHECKED, 0);
+        if (LOWORD(wp) == IDC_O_ONRAM &&
+            IsDlgButtonChecked(h, IDC_O_ONRAM) == BST_CHECKED)
+            SendMessageW(GetDlgItem(h, IDC_O_ONRAMADV), BM_SETCHECK, BST_UNCHECKED, 0);
         break;
     case WM_CLOSE:
         g_modal_done = 1;
@@ -753,7 +770,7 @@ static void open_options(void) {
     g_modal_done = 0;
     HWND h = CreateWindowExW(0, L"7zBoxOpt", S(S_OPTS_TITLE),
                              WS_POPUP | WS_CAPTION | WS_SYSMENU,
-                             0, 0, 340, 240, g_hMain, NULL, g_hinst, NULL);
+                             0, 0, 340, 266, g_hMain, NULL, g_hinst, NULL);
     if (!h) return;
     CreateWindowW(L"STATIC", S(S_OPT_LEVEL), WS_CHILD | WS_VISIBLE,
                   12, 16, 110, 20, h, NULL, g_hinst, NULL);
@@ -784,13 +801,17 @@ static void open_options(void) {
     g_opt_hNoaslr = CreateWindowW(L"BUTTON", S(S_OPT_NOASLR),
                   WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
                   12, 136, 300, 22, h, (HMENU)IDC_O_NOASLR, g_hinst, NULL);
+    g_opt_hOnramadv = CreateWindowW(L"BUTTON", S(S_OPT_ONRAMADV),
+                  WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
+                  12, 162, 300, 22, h, (HMENU)IDC_O_ONRAMADV, g_hinst, NULL);
     SendMessageW(g_opt_hOnram, BM_SETCHECK, g_opt_onram ? BST_CHECKED : BST_UNCHECKED, 0);
     SendMessageW(g_opt_hDel, BM_SETCHECK, g_opt_del ? BST_CHECKED : BST_UNCHECKED, 0);
     SendMessageW(g_opt_hNoaslr, BM_SETCHECK, g_opt_noaslr ? BST_CHECKED : BST_UNCHECKED, 0);
+    SendMessageW(g_opt_hOnramadv, BM_SETCHECK, g_opt_onramadv ? BST_CHECKED : BST_UNCHECKED, 0);
     CreateWindowW(L"BUTTON", S(S_BTN_OK), WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON,
-                  80, 180, 80, 26, h, (HMENU)IDOK, g_hinst, NULL);
+                  80, 206, 80, 26, h, (HMENU)IDOK, g_hinst, NULL);
     CreateWindowW(L"BUTTON", S(S_CANCEL), WS_CHILD | WS_VISIBLE,
-                  176, 180, 80, 26, h, (HMENU)IDCANCEL, g_hinst, NULL);
+                  176, 206, 80, 26, h, (HMENU)IDCANCEL, g_hinst, NULL);
     {
         HWND c = GetWindow(h, GW_CHILD);
         while (c) {
@@ -804,7 +825,7 @@ static void open_options(void) {
     RECT rc;
     GetWindowRect(g_hMain, &rc);
     SetWindowPos(h, NULL, rc.left + (rc.right - rc.left - 340) / 2,
-                 rc.top + (rc.bottom - rc.top - 240) / 2, 0, 0, SWP_NOSIZE | SWP_NOZORDER);
+                 rc.top + (rc.bottom - rc.top - 266) / 2, 0, 0, SWP_NOSIZE | SWP_NOZORDER);
     EnableWindow(g_hMain, FALSE);
     ShowWindow(h, SW_SHOW);
     SetForegroundWindow(h);
@@ -884,13 +905,6 @@ static void do_pack(void) {
     char maina[1024];
     w2a(maina, sizeof maina, mainw);
     int machine = pe_machine(maina);
-    wchar_t loaderw[MAX_PATH];
-    if ((machine != 0x014c && machine != 0x8664) ||
-        !extract_embedded_loader(machine, loaderw, MAX_PATH)) {
-        DeleteFileW(mfn);
-        MessageBoxW(g_hMain, S(S_WARN_LOADER), L"7zBox", MB_ICONWARNING);
-        return;
-    }
 
     char **argv = (char **)malloc(sizeof(char *) * 20);
     int k = 0;
@@ -900,6 +914,38 @@ static void do_pack(void) {
     argv[k++] = dup_a(mfn);
     argv[k++] = dup_a(L"-o");
     argv[k++] = dup_a(outw);
+
+    if (g_opt_onramadv) {
+        /* ONRAMADV: the main EXE becomes the outer PE with the runtime
+         * injected (TLS callback -> in-memory VFS -> original EP in-process).
+         * No loader, no 7z archive. 32-bit main EXE only. */
+        if (machine != 0x014c) {
+            DeleteFileW(mfn);
+            MessageBoxW(g_hMain, S(S_WARN_ONRAMADV64), L"7zBox", MB_ICONWARNING);
+            return;
+        }
+        wchar_t rtp[MAX_PATH], rtf[MAX_PATH];
+        GetTempPathW(MAX_PATH, rtp);
+        swprintf(rtf, MAX_PATH, L"%ls7zbox_rt2.dll", rtp);
+        if (!extract_rcdata_to(80, rtf)) {
+            DeleteFileW(mfn);
+            MessageBoxW(g_hMain, S(S_WARN_LOADER), L"7zBox", MB_ICONWARNING);
+            return;
+        }
+        argv[k++] = dup_a(L"--onramadv");
+        argv[k++] = dup_a(L"--onramadv-runtime");
+        argv[k++] = dup_a(rtf);
+        run_async(0, k, argv);
+        return;
+    }
+
+    wchar_t loaderw[MAX_PATH];
+    if ((machine != 0x014c && machine != 0x8664) ||
+        !extract_embedded_loader(machine, loaderw, MAX_PATH)) {
+        DeleteFileW(mfn);
+        MessageBoxW(g_hMain, S(S_WARN_LOADER), L"7zBox", MB_ICONWARNING);
+        return;
+    }
     argv[k++] = dup_a(L"--loader");
     argv[k++] = dup_a(loaderw);
     argv[k++] = dup_a(L"--level");
