@@ -206,6 +206,7 @@ static const wchar_t *g_str[3][S_COUNT] = {
 static HFONT g_font = NULL;
 static HINSTANCE g_hinst = NULL;
 static HWND g_hMain = NULL;
+static void restore_main_window(void);
 static int g_busy = 0;
 static char g_logpath[512];   /* set by run_async, read by WM_RUN_DONE */
 
@@ -571,7 +572,11 @@ static void add_files_dialog(void) {
     ofn.lpstrFile = buf;
     ofn.nMaxFile = (DWORD)(sizeof buf / sizeof buf[0]);
     ofn.Flags = OFN_ALLOWMULTISELECT | OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
-    if (!GetOpenFileNameW(&ofn)) return;
+    if (!GetOpenFileNameW(&ofn)) {
+        restore_main_window();
+        return;
+    }
+    restore_main_window();
     wchar_t *p = buf;
     DWORD fa = GetFileAttributesW(p);
     if (fa != INVALID_FILE_ATTRIBUTES && (fa & FILE_ATTRIBUTE_DIRECTORY)) {
@@ -598,7 +603,10 @@ static void add_folder_dialog(void) {
     bi.lpszTitle = S(S_MI_ADDFOLDER);
     bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
     LPITEMIDLIST pidl = SHBrowseForFolderW(&bi);
-    if (!pidl) return;
+    if (!pidl) {
+        restore_main_window();
+        return;
+    }
     wchar_t path[MAX_PATH * 2];
     if (SHGetPathFromIDListW(pidl, path)) {
         const wchar_t *b = wcsrchr(path, L'\\');
@@ -606,6 +614,7 @@ static void add_folder_dialog(void) {
         tree_add_entry(b, path);
     }
     CoTaskMemFree(pidl);
+    restore_main_window();
 }
 
 static int prompt_run(const wchar_t *title, const wchar_t *label,
@@ -620,6 +629,8 @@ static void btn_add(void) {
     SetForegroundWindow(g_hMain);
     int cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, g_hMain, NULL);
     DestroyMenu(m);
+    if (cmd != IDM_ADDFILE && cmd != IDM_ADDFOLDER)
+        restore_main_window();
     if (cmd == IDM_ADDFILE) add_files_dialog();
     else if (cmd == IDM_ADDFOLDER) add_folder_dialog();
 }
@@ -671,6 +682,22 @@ static void btn_clear_all(void) {
 
 /* ---- generic modal runner + prompt dialog ---- */
 
+
+/* Re-enable the main window and bring it back to the foreground.
+ * Custom modal dialogs disable the owner, then destroy themselves while the
+ * owner is still disabled. Windows then activates whatever is behind, so the
+ * main window drops to the background. Re-enable the owner before the dialog
+ * is destroyed, and activate it again after the modal loop. */
+static void restore_main_window(void) {
+    if (!g_hMain) return;
+    EnableWindow(g_hMain, TRUE);
+    if (IsIconic(g_hMain)) ShowWindow(g_hMain, SW_RESTORE);
+    SetWindowPos(g_hMain, HWND_TOP, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+    SetForegroundWindow(g_hMain);
+    SetActiveWindow(g_hMain);
+}
+
 static int g_modal_done = 0;
 static int g_prompt_ok = 0;
 static wchar_t g_prompt_init[260];
@@ -685,12 +712,14 @@ static LRESULT CALLBACK PromptProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             wcscpy(init_buf, g_prompt_init);
             g_prompt_ok = 1;
             g_modal_done = 1;
+            restore_main_window();
             DestroyWindow(h);
             return 0;
         }
         if (LOWORD(wp) == IDCANCEL) {
             g_prompt_ok = 0;
             g_modal_done = 1;
+            restore_main_window();
             DestroyWindow(h);
             return 0;
         }
@@ -698,6 +727,7 @@ static LRESULT CALLBACK PromptProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_CLOSE:
         g_prompt_ok = 0;
         g_modal_done = 1;
+        restore_main_window();
         DestroyWindow(h);
         return 0;
     }
@@ -756,7 +786,7 @@ static int prompt_run(const wchar_t *title, const wchar_t *label,
             DispatchMessageW(&m);
         }
     }
-    EnableWindow(g_hMain, TRUE);
+    restore_main_window();
     return g_prompt_ok && g_prompt_init[0] != 0;
 }
 
@@ -785,11 +815,13 @@ static LRESULT CALLBACK OptProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             g_opt_noaslr = IsDlgButtonChecked(h, IDC_O_NOASLR) == BST_CHECKED;
             g_opt_onramadv = IsDlgButtonChecked(h, IDC_O_ONRAMADV) == BST_CHECKED;
             g_modal_done = 1;
+            restore_main_window();
             DestroyWindow(h);
             return 0;
         }
         if (LOWORD(wp) == IDCANCEL) {
             g_modal_done = 1;
+            restore_main_window();
             DestroyWindow(h);
             return 0;
         }
@@ -804,6 +836,7 @@ static LRESULT CALLBACK OptProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         break;
     case WM_CLOSE:
         g_modal_done = 1;
+        restore_main_window();
         DestroyWindow(h);
         return 0;
     }
@@ -893,7 +926,7 @@ static void open_options(void) {
         TranslateMessage(&m);
         DispatchMessageW(&m);
     }
-    EnableWindow(g_hMain, TRUE);
+    restore_main_window();
 }
 
 /* ---- pack ---- */
@@ -1140,6 +1173,7 @@ static void browse_main_exe(void) {
         set_text(g_hMainEdit, file);
         auto_output_for(file);
     }
+    restore_main_window();
 }
 
 static void browse_output(void) {
@@ -1163,6 +1197,7 @@ static void browse_output(void) {
     ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST;
     if (GetSaveFileNameW(&ofn))
         set_text(g_hOutEdit, file);
+    restore_main_window();
 }
 
 /* ---- ONRAMADV manual unpack ----
