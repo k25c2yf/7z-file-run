@@ -157,7 +157,7 @@ def build(inpath, rtpath, outpath, arch_folder=None, compress=False):
 
     # --- 5. merged callback array appended after runtime image ---
     cb_off = align_up(rt.sizeofimage, 16)
-    merged = existing_cbs + [my_cb_va, 0]
+    merged = [my_cb_va] + existing_cbs + [0]  # runtime first so deferred IAT is ready
     cb_bytes = b''.join(struct.pack('<I', c) for c in merged)
     buf.extend(bytearray(cb_off + len(cb_bytes) - len(buf)))
     buf[cb_off:cb_off+len(cb_bytes)] = cb_bytes

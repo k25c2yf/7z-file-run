@@ -55,6 +55,13 @@ typedef HANDLE (NTAPI *PFN_FindFirstFileW)(LPCWSTR, void*);
 typedef BOOL   (NTAPI *PFN_FindNextFileW)(HANDLE, void*);
 typedef BOOL   (NTAPI *PFN_FindClose)(HANDLE);
 typedef DWORD  (NTAPI *PFN_GetModuleFileNameW)(HANDLE, LPWSTR, DWORD);
+typedef DWORD  (NTAPI *PFN_GetTempPathW)(DWORD, LPWSTR);
+typedef HANDLE (NTAPI *PFN_LoadLibraryW)(LPCWSTR);
+typedef BOOL   (NTAPI *PFN_CreateDirectoryW)(LPCWSTR, LPVOID);
+typedef DWORD  (NTAPI *PFN_GetCurrentProcessId)(void);
+typedef void*  (NTAPI *PFN_GetProcAddress)(void*, const char*);
+typedef HANDLE (NTAPI *PFN_CreateThread)(LPVOID, SIZE_T_NT, DWORD (NTAPI *)(LPVOID), LPVOID, DWORD, DWORD*);
+typedef DWORD  (NTAPI *PFN_WaitForSingleObject)(HANDLE, DWORD);
 typedef DWORD  (NTAPI *PFN_GetFileType)(HANDLE);
 typedef void   (NTAPI *PFN_FlushInstructionCache)(HANDLE, LPCVOID, SIZE_T_NT);
 
@@ -245,7 +252,9 @@ LzSRes LzmaDecode(LZByte *dest, LzSizeT *destLen, const LZByte *src, LzSizeT *sr
 #define MAX_FILES 2048
 #define MAX_HANDLES 64
 #define GENERIC_READ 0x80000000
+#define GENERIC_EXECUTE 0x20000000
 #define OPEN_EXISTING 3
+#define OPEN_ALWAYS 4
 #define FILE_SHARE_READ 1
 #define FILE_BEGIN 0
 #define FILE_CURRENT 1
@@ -295,13 +304,29 @@ typedef struct { const wchar_t *name; DWORD name_len; const unsigned char *data;
 static ARCENT g_files[MAX_FILES];
 static int g_nfiles = 0;
 
-/* Patcher-written config. x86 CZB1 (va32,size32); x64 CZB2 (size32,va64). */
+/* Patcher-written config.
+ * x86 CZB1: arch_va32, arch_size32, def_va32, def_size32
+ * x64 CZB2: arch_size32, arch_va64, def_va64, def_size32 (+pad)
+ * def_* points at an optional '7ZDI' deferred-import blob in .7zrt. */
 #ifdef _WIN64
-typedef struct { DWORD magic; DWORD arch_size; unsigned long long arch_va; } ZBOX_CFG;
-EXPORTED ZBOX_CFG g_cfg = { 0x325A4243u, 0, 0 };
+typedef struct {
+    DWORD magic;
+    DWORD arch_size;
+    unsigned long long arch_va;
+    unsigned long long def_va;
+    DWORD def_size;
+    DWORD _pad;
+} ZBOX_CFG;
+EXPORTED ZBOX_CFG g_cfg = { 0x325A4243u, 0, 0, 0, 0, 0 };
 #else
-typedef struct { DWORD magic; DWORD arch_va; DWORD arch_size; } ZBOX_CFG;
-EXPORTED ZBOX_CFG g_cfg = { 0x315A4243u, 0, 0 };
+typedef struct {
+    DWORD magic;
+    DWORD arch_va;
+    DWORD arch_size;
+    DWORD def_va;
+    DWORD def_size;
+} ZBOX_CFG;
+EXPORTED ZBOX_CFG g_cfg = { 0x315A4243u, 0, 0, 0, 0 };
 #endif
 
 static void load_archive(const unsigned char *a, unsigned long arch_size){
@@ -541,7 +566,6 @@ static void decompress_and_load(void){
 
 #ifdef ZBOX_DEBUG
 /* ---- diag: GetProcAddress hook (log requested names, passthrough) ---- */
-typedef void* (NTAPI *PFN_GetProcAddress)(void*, const char*);
 static PFN_GetProcAddress api_GetProcAddress = 0;
 static HANDLE g_gpa_log = 0;
 static void* NTAPI hook_GetProcAddress(void *hModule, const char *name){
@@ -1542,16 +1566,162 @@ static NTSTATUS NTAPI hook_NtQueryFullAttributesFile(OBJATTR_NT *oa, FILENETOPEN
       nt_leave(); return rc; }
 }
 
+/* Spill an archive entry to a real temp file so the PE loader can SEC_IMAGE
+ * map it (pagefile-backed sections are not valid image sections). */
+static int g_spill_ready = 0;
+static wchar_t g_spillDir[520];
+static DWORD g_spillDirLen = 0;
+static PFN_GetTempPathW api_GetTempPathW = 0;
+static PFN_CreateDirectoryW api_CreateDirectoryW = 0;
+static PFN_LoadLibraryW api_LoadLibraryW = 0;
+static PFN_GetProcAddress api_GetProcAddress_k32 = 0;
+static PFN_GetCurrentProcessId api_GetCurrentProcessId = 0;
+
+static UPTR kernel32_base(void){
+    UPTR peb;
+#ifdef _WIN64
+    __asm__ __volatile__("mov %%gs:0x60, %0" : "=r"(peb));
+#else
+    __asm__ __volatile__("mov %%fs:0x30, %0" : "=r"(peb));
+#endif
+    if(!peb) return 0;
+#ifdef _WIN64
+    UPTR ldr = *(UPTR*)(peb + 0x18);
+    if(!ldr) return 0;
+    UPTR head = ldr + 0x10;
+    UPTR entry = *(UPTR*)head;
+    int guard = 0;
+    while(entry && entry != head && guard < 64){
+        UPTR base = *(UPTR*)(entry + 0x30);
+        if(base && export_addr(base, "CreateFileW")) return base;
+        entry = *(UPTR*)entry;
+        guard++;
+    }
+#else
+    UPTR ldr = *(UPTR*)(peb + 0x0C);
+    if(!ldr) return 0;
+    UPTR head = ldr + 0x0C;
+    UPTR entry = *(UPTR*)head;
+    int guard = 0;
+    while(entry && entry != head && guard < 64){
+        UPTR base = *(UPTR*)(entry + 0x18);
+        if(base && export_addr(base, "CreateFileW")) return base;
+        entry = *(UPTR*)entry;
+        guard++;
+    }
+#endif
+    return 0;
+}
+
+static void resolve_spill_apis(void){
+    if(g_spill_ready) return;
+    UPTR k32 = kernel32_base();
+    if(!k32) return;
+    api_GetTempPathW = (PFN_GetTempPathW)export_addr(k32, "GetTempPathW");
+    api_CreateDirectoryW = (PFN_CreateDirectoryW)export_addr(k32, "CreateDirectoryW");
+    api_LoadLibraryW = (PFN_LoadLibraryW)export_addr(k32, "LoadLibraryW");
+    api_GetProcAddress_k32 = (PFN_GetProcAddress)export_addr(k32, "GetProcAddress");
+    api_GetCurrentProcessId = (PFN_GetCurrentProcessId)export_addr(k32, "GetCurrentProcessId");
+    if(!(api_GetTempPathW && api_CreateDirectoryW && api_CreateFileW && api_WriteFile && api_CloseHandle))
+        return;
+    wchar_t tmp[260];
+    DWORD n = api_GetTempPathW(260, tmp);
+    if(!n || n >= 260) return;
+    /* %TEMP%\zbox_<pid>\ */
+    DWORD pos = 0;
+    while(pos < n && pos < 400){ g_spillDir[pos] = tmp[pos]; pos++; }
+    if(pos && g_spillDir[pos-1] != L'\\' && g_spillDir[pos-1] != L'/') g_spillDir[pos++] = L'\\';
+    const wchar_t pre[] = { 'z','b','o','x','_',0 };
+    for(int i=0; pre[i] && pos < 500; i++) g_spillDir[pos++] = pre[i];
+    DWORD pid = api_GetCurrentProcessId ? api_GetCurrentProcessId() : 0;
+    /* write pid as decimal */
+    wchar_t digs[16]; int nd = 0;
+    if(pid == 0) digs[nd++] = '0';
+    else {
+        DWORD v = pid;
+        while(v && nd < 16){ digs[nd++] = (wchar_t)('0' + (v % 10)); v /= 10; }
+        /* reverse */
+        for(int i=0; i<nd/2; i++){ wchar_t t=digs[i]; digs[i]=digs[nd-1-i]; digs[nd-1-i]=t; }
+    }
+    for(int i=0; i<nd && pos < 500; i++) g_spillDir[pos++] = digs[i];
+    g_spillDir[pos++] = L'\\';
+    g_spillDir[pos] = 0;
+    g_spillDirLen = pos;
+    api_CreateDirectoryW(g_spillDir, 0);
+    g_spill_ready = 1;
+}
+
+/* Build %TEMP%\zbox_<pid>\\<basename> for archive entry fidx. */
+static int spill_path_for(int fidx, wchar_t *out, DWORD out_cap){
+    if(fidx < 0 || fidx >= g_nfiles || !out || out_cap < 8) return 0;
+    resolve_spill_apis();
+    if(!g_spill_ready) return 0;
+    ARCENT *f = &g_files[fidx];
+    /* basename of archive name */
+    DWORD boff = 0;
+    for(DWORD i=0; i<f->name_len; i++){
+        if(f->name[i]==L'\\' || f->name[i]==L'/') boff = i + 1;
+    }
+    DWORD blen = f->name_len - boff;
+    if(g_spillDirLen + blen + 1 > out_cap) return 0;
+    memcpy(out, g_spillDir, g_spillDirLen * sizeof(wchar_t));
+    memcpy(out + g_spillDirLen, f->name + boff, blen * sizeof(wchar_t));
+    out[g_spillDirLen + blen] = 0;
+    return 1;
+}
+
+/* Write archive bytes to spill path if missing; return a real CreateFile handle. */
+static HANDLE spill_open_real(int fidx, DWORD access, DWORD share, DWORD disp, DWORD flags){
+    wchar_t path[520];
+    if(!spill_path_for(fidx, path, 520)) return 0;
+    if(!api_CreateFileW || !api_WriteFile || !api_CloseHandle) return 0;
+    /* If file already spilled, just open it. */
+    HANDLE exist = api_CreateFileW(path, access ? access : GENERIC_READ,
+                                   share ? share : FILE_SHARE_READ, 0, OPEN_EXISTING,
+                                   FILE_ATTRIBUTE_NORMAL, 0);
+    if(exist && exist != INVALID_HANDLE_VALUE) return exist;
+    /* Create/overwrite and write. */
+    HANDLE h = api_CreateFileW(path, GENERIC_WRITE, 0, 0, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, 0);
+    if(!h || h == INVALID_HANDLE_VALUE) return 0;
+    ARCENT *f = &g_files[fidx];
+    DWORD left = f->size, off = 0;
+    while(left){
+        DWORD chunk = left > (1u << 20) ? (1u << 20) : left;
+        DWORD wr = 0;
+        if(!api_WriteFile(h, f->data + off, chunk, &wr, 0) || wr == 0){
+            api_CloseHandle(h);
+            return 0;
+        }
+        off += wr; left -= wr;
+    }
+    api_CloseHandle(h);
+    return api_CreateFileW(path, access ? access : GENERIC_READ,
+                           share ? share : FILE_SHARE_READ, 0, OPEN_EXISTING,
+                           flags ? flags : FILE_ATTRIBUTE_NORMAL, 0);
+}
+
+#define SEC_IMAGE 0x1000000u
+
 /* mmap route: a fake file handle passed to NtCreateSection is served with a
  * pagefile-backed section pre-filled from the archive (zero disk I/O), the
- * same as the CreateFileMappingW hook. The returned section is real, so
- * NtMapViewOfSection needs no hook. */
+ * same as the CreateFileMappingW hook. SEC_IMAGE (DLL/EXE mapping) cannot use
+ * a pagefile section — spill the archive bytes to a temp file and let the
+ * real loader map that instead (EVB "MAP executable using temporary files"). */
 static NTSTATUS NTAPI hook_NtCreateSection(PHANDLE_NT out, ULONG_NT access, OBJATTR_NT *oa,
         long long *maxSize, ULONG_NT prot, ULONG_NT flags, HANDLE fileHandle){
     (void)oa;
     if(!nt_enter(8)) return STATUS_ACCESS_DENIED;
     VHSLOT *s = vh_slot(fileHandle);
     if(s){
+        if(flags & SEC_IMAGE){
+            HANDLE real = spill_open_real(s->fidx, GENERIC_READ|GENERIC_EXECUTE, FILE_SHARE_READ, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
+            if(real && real != INVALID_HANDLE_VALUE){
+                NTSTATUS rc = ((PFN_NtCreateSection)real_NtCreateSection)(out, access, oa, maxSize, prot, flags, real);
+                if(api_CloseHandle) api_CloseHandle(real);
+                nt_leave(); return rc;
+            }
+            nt_leave(); return STATUS_ACCESS_DENIED;
+        }
         DWORD hi = 0, lo = 0;
         if(maxSize){
             unsigned long long sz = (unsigned long long)(*maxSize);
@@ -1752,6 +1922,178 @@ static void write_ovf(void){
 #endif
 }
 
+/* ---- Deferred static imports ('7ZDI') ----
+ * The packer strips import descriptors for DLLs that live in the archive, so
+ * the Windows loader does not try to resolve them before our TLS callback.
+ * After hooks are installed we spill those DLLs to a temp directory, LoadLibrary
+ * them, and write the IAT slots ourselves. Layout of the blob:
+ *   '7ZDI' + count(u32)
+ *   then count records:
+ *     dll_name_off(u32)  ASCII NUL-terminated, blob-relative
+ *     iat_rva(u32)       FirstThunk RVA in the host EXE
+ *     nimports(u32)
+ *     nimports x { kind(u32): 0=name,1=ordinal; value(u32): name_off or ordinal }
+ */
+static int find_file_basename_a(const char *dll){
+    if(!dll || !g_nfiles) return -1;
+    /* measure dll length and find its basename */
+    DWORD dlen = 0; while(dll[dlen]) dlen++;
+    DWORD boff = 0;
+    for(DWORD i=0; i<dlen; i++){
+        if(dll[i]=='\\' || dll[i]=='/' || dll[i]==':') boff = i + 1;
+    }
+    const char *base = dll + boff;
+    DWORD blen = dlen - boff;
+    for(int i=0; i<g_nfiles; i++){
+        DWORD fboff = 0;
+        for(DWORD k=0; k<g_files[i].name_len; k++){
+            if(g_files[i].name[k]==L'\\' || g_files[i].name[k]==L'/') fboff = k + 1;
+        }
+        DWORD flen = g_files[i].name_len - fboff;
+        if(flen != blen) continue;
+        int ok = 1;
+        for(DWORD k=0; k<blen; k++){
+            wchar_t a = g_files[i].name[fboff+k];
+            char b = base[k];
+            if(a>='A'&&a<='Z') a += 32;
+            if(b>='A'&&b<='Z') b += 32;
+            if(a != (wchar_t)(unsigned char)b){ ok = 0; break; }
+        }
+        if(ok) return i;
+    }
+    return -1;
+}
+
+typedef struct { UPTR exeBase; DWORD result; } DEFJOB;
+
+static DWORD deferred_worker_body(UPTR exeBase){
+    DWORD def_size = g_cfg.def_size;
+    if(!def_size || def_size < 8) return 0;
+    const unsigned char *blob = (const unsigned char*)(UPTR)g_cfg.def_va;
+    if(!blob) return 0;
+    if(blob[0]!='7'||blob[1]!='Z'||blob[2]!='D'||blob[3]!='I') return 1;
+    DWORD count = *(const DWORD*)(blob + 4);
+    if(count == 0 || count > 256) return 1;
+    resolve_spill_apis();
+    if(!g_spill_ready || !api_LoadLibraryW || !api_GetProcAddress_k32) return 2;
+
+    DWORD off = 8;
+    for(DWORD di=0; di<count; di++){
+        if(off + 12 > def_size) return 3;
+        DWORD name_off = *(const DWORD*)(blob + off + 0);
+        DWORD nimp     = *(const DWORD*)(blob + off + 8);
+        off += 12 + nimp * 8;
+        if(name_off >= def_size) continue;
+        const char *dll = (const char*)(blob + name_off);
+        int fidx = find_file_basename_a(dll);
+        if(fidx >= 0){
+            HANDLE h = spill_open_real(fidx, GENERIC_READ, FILE_SHARE_READ, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
+            if(h && h != INVALID_HANDLE_VALUE) api_CloseHandle(h);
+        }
+    }
+
+    off = 8;
+    for(DWORD di=0; di<count; di++){
+        if(off + 12 > def_size) return 3;
+        DWORD name_off = *(const DWORD*)(blob + off + 0);
+        DWORD iat_rva  = *(const DWORD*)(blob + off + 4);
+        DWORD nimp     = *(const DWORD*)(blob + off + 8);
+        const unsigned char *imps = blob + off + 12;
+        off += 12 + nimp * 8;
+        if(name_off >= def_size) continue;
+        const char *dll = (const char*)(blob + name_off);
+        int fidx = find_file_basename_a(dll);
+        if(fidx < 0) continue;
+        wchar_t path[520];
+        if(!spill_path_for(fidx, path, 520)) continue;
+        HANDLE mod = api_LoadLibraryW(path);
+        if(!mod) continue;
+        UPTR *iat = (UPTR*)(exeBase + iat_rva);
+        for(DWORD j=0; j<nimp; j++){
+            DWORD kind = *(const DWORD*)(imps + j*8 + 0);
+            DWORD val  = *(const DWORD*)(imps + j*8 + 4);
+            UPTR fn = 0;
+            if(kind == 1){
+                fn = (UPTR)api_GetProcAddress_k32(mod, (const char*)(UPTR)(val & 0xFFFF));
+            } else if(val < def_size){
+                fn = (UPTR)api_GetProcAddress_k32(mod, (const char*)(blob + val));
+            }
+            if(fn){
+                DWORD oldp = 0;
+                if(api_VirtualProtect)
+                    api_VirtualProtect(&iat[j], sizeof(UPTR), PAGE_READWRITE, &oldp);
+                iat[j] = fn;
+                if(api_VirtualProtect && oldp)
+                    api_VirtualProtect(&iat[j], sizeof(UPTR), oldp, &oldp);
+            }
+        }
+    }
+    /* Evidence: list deferred DLLs that were LoadLibrary'd from the archive. */
+    if(api_CreateFileW && api_WriteFile && api_CloseHandle){
+        wchar_t lp[] = { 'z','b','o','x','_','d','e','f','.','l','o','g',0 };
+        HANDLE lh = api_CreateFileW(lp, GENERIC_WRITE, FILE_SHARE_READ, 0, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, 0);
+        if(lh && lh != INVALID_HANDLE_VALUE){
+            DWORD off2 = 8;
+            for(DWORD di=0; di<count; di++){
+                if(off2 + 12 > def_size) break;
+                DWORD name_off = *(const DWORD*)(blob + off2 + 0);
+                DWORD nimp = *(const DWORD*)(blob + off2 + 8);
+                off2 += 12 + nimp * 8;
+                if(name_off >= def_size) continue;
+                const char *dll = (const char*)(blob + name_off);
+                int fidx = find_file_basename_a(dll);
+                if(fidx < 0) continue;
+                DWORD wr=0, n=0; while(dll[n]) n++;
+                api_WriteFile(lh, dll, n, &wr, 0);
+                api_WriteFile(lh, "\n", 1, &wr, 0);
+            }
+            api_CloseHandle(lh);
+        }
+    }
+    return 0;
+}
+
+typedef void* (NTAPI *PFN_ConvertThreadToFiber)(LPVOID);
+typedef void* (NTAPI *PFN_CreateFiber)(SIZE_T_NT, void (NTAPI *)(LPVOID), LPVOID);
+typedef void  (NTAPI *PFN_SwitchToFiber)(LPVOID);
+typedef void  (NTAPI *PFN_DeleteFiber)(LPVOID);
+
+static void* g_main_fiber = 0;
+
+static void NTAPI deferred_fiber_entry(LPVOID param){
+    DEFJOB *job = (DEFJOB*)param;
+    job->result = deferred_worker_body(job->exeBase);
+    if(g_main_fiber){
+        UPTR k32 = kernel32_base();
+        PFN_SwitchToFiber pSw = (PFN_SwitchToFiber)export_addr(k32, "SwitchToFiber");
+        if(pSw) pSw(g_main_fiber);
+    }
+}
+
+static void load_deferred_imports(UPTR exeBase){
+    if(!g_cfg.def_size || !g_cfg.def_va) return;
+    UPTR k32 = kernel32_base();
+    if(!k32) { deferred_worker_body(exeBase); return; }
+    PFN_ConvertThreadToFiber pConv = (PFN_ConvertThreadToFiber)export_addr(k32, "ConvertThreadToFiber");
+    PFN_CreateFiber pCreate = (PFN_CreateFiber)export_addr(k32, "CreateFiber");
+    PFN_SwitchToFiber pSwitch = (PFN_SwitchToFiber)export_addr(k32, "SwitchToFiber");
+    PFN_DeleteFiber pDel = (PFN_DeleteFiber)export_addr(k32, "DeleteFiber");
+    DEFJOB job; job.exeBase = exeBase; job.result = 0;
+    if(pConv && pCreate && pSwitch && pDel){
+        g_main_fiber = pConv(0);
+        if(g_main_fiber){
+            /* 2 MiB fiber stack — TLS callback stack is tiny under Wine. */
+            void *fib = pCreate((SIZE_T_NT)(2u * 1024u * 1024u), deferred_fiber_entry, &job);
+            if(fib){
+                pSwitch(fib);
+                pDel(fib);
+                return;
+            }
+        }
+    }
+    deferred_worker_body(exeBase);
+}
+
 EXPORTED DWORD NTAPI zbox_tls_cb(void *hDllHandle, DWORD reason, void *reserved){
     (void)reserved;
     if(reason != 1) return 0;
@@ -1762,6 +2104,22 @@ EXPORTED DWORD NTAPI zbox_tls_cb(void *hDllHandle, DWORD reason, void *reserved)
     api_WriteFile   = (PFN_WriteFile)  resolve_from_iat(exeBase, "KERNEL32.dll", "WriteFile");
     api_CloseHandle = (PFN_CloseHandle)resolve_from_iat(exeBase, "KERNEL32.dll", "CloseHandle");
     api_VirtualProtect = (PFN_VirtualProtect)resolve_from_iat(exeBase, "KERNEL32.dll", "VirtualProtect");
+    /* Hosts like Firefox omit WriteFile from the IAT; pull missing APIs from
+     * kernel32's export table so spill/deferred-load and diagnostics work. */
+    {
+        UPTR k32 = kernel32_base();
+        if(k32){
+            if(!api_CreateFileW) api_CreateFileW = (PFN_CreateFileW)export_addr(k32, "CreateFileW");
+            if(!api_ReadFile)    api_ReadFile    = (PFN_ReadFile)export_addr(k32, "ReadFile");
+            if(!api_WriteFile)   api_WriteFile   = (PFN_WriteFile)export_addr(k32, "WriteFile");
+            if(!api_CloseHandle) api_CloseHandle = (PFN_CloseHandle)export_addr(k32, "CloseHandle");
+            if(!api_VirtualProtect) api_VirtualProtect = (PFN_VirtualProtect)export_addr(k32, "VirtualProtect");
+            if(!api_SetFilePointer) api_SetFilePointer = (PFN_SetFilePointer)export_addr(k32, "SetFilePointer");
+            if(!api_GetModuleFileNameW) api_GetModuleFileNameW = (PFN_GetModuleFileNameW)export_addr(k32, "GetModuleFileNameW");
+            if(!api_GetFileSize) api_GetFileSize = (PFN_GetFileSize)export_addr(k32, "GetFileSize");
+            if(!api_SetLastError) api_SetLastError = (PFN_SetLastError)export_addr(k32, "SetLastError");
+        }
+    }
     api_SetLastError      = (PFN_SetLastError)     resolve_from_iat(exeBase, "KERNEL32.dll", "SetLastError");
     api_GetFileSize       = (PFN_GetFileSize)      resolve_from_iat(exeBase, "KERNEL32.dll", "GetFileSize");
     api_SetFilePointer    = (PFN_SetFilePointer)   resolve_from_iat(exeBase, "KERNEL32.dll", "SetFilePointer");
@@ -1779,7 +2137,7 @@ EXPORTED DWORD NTAPI zbox_tls_cb(void *hDllHandle, DWORD reason, void *reserved)
     compute_exeDir();   /* archive root = container EXE's directory */
     write_prog(1);   /* entry */
     decompress_and_load();
-#ifdef ZBOX_DEBUG
+    #ifdef ZBOX_DEBUG
     write_prog(2);   /* decompressed */
     write_marker();
     write_prog(3);   /* marker done */
@@ -1813,6 +2171,7 @@ EXPORTED DWORD NTAPI zbox_tls_cb(void *hDllHandle, DWORD reason, void *reserved)
 #endif
     install_nt_hooks();   /* Nt-layer inline hooks: full memory serving (EVB parity) */
     write_prog(57);  /* install_nt_hooks returned */
+    load_deferred_imports(exeBase);  /* static imports of archived DLLs */
     write_ovf();     /* always-on: dump recursion-overflow bitmask for stack-overflow diagnosis */
     write_prog(58);  /* write_ovf done */
 #ifdef ZBOX_DEBUG

@@ -22,7 +22,10 @@ EXE** with a high-compression 7z payload appended to the PE file.
 - **ONRAM-adv prototype** (`onramadv/`, experimental): an EVB-style
   single-container in-process model (PE32 and PE32+) — the runtime is injected as a TLS
   callback that serves the payload from memory before the original entry
-  point runs (no extraction, no child process). Containers are
+  point runs (no extraction, no child process). Static imports of DLLs that
+  are inside the archive are deferred until after the runtime hooks are up,
+  then loaded from a temp spill (EVB-style), so 64-bit apps like Firefox can
+  ship `mozglue.dll` inside the container. Containers are
   self-describing: each one embeds a marker pointing at this repository
   and a copy of the Python unpacker, which `unpack` / `7zboxgui unpack`
   extracts alongside the payload. See `onramadv/`.

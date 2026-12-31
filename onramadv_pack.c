@@ -496,6 +496,336 @@ static int oap_build_archive(const char *folder, unsigned char **out, size_t *ou
     *out = buf; *out_len = total;
     return 0;
 }
+/* ---- Deferred static imports (7ZDI) ----
+ * DLLs that appear both in the PE import table and in the embedded archive
+ * cannot be resolved by the Windows loader before our TLS callback runs.
+ * Strip those import descriptors and record them in a '7ZDI' blob so the
+ * runtime can LoadLibrary + fill the IAT after hooks are installed. */
+
+static int oap_ascii_ieq(const char *a, const char *b) {
+    while (*a && *b) {
+        char ca = *a++, cb = *b++;
+        if (ca >= 'A' && ca <= 'Z') ca = (char)(ca + 32);
+        if (cb >= 'A' && cb <= 'Z') cb = (char)(cb + 32);
+        if (ca != cb) return 0;
+    }
+    return *a == 0 && *b == 0;
+}
+
+static const char *oap_basename_a(const char *p) {
+    const char *b = p;
+    for (; *p; p++) if (*p == '\\' || *p == '/' || *p == ':') b = p + 1;
+    return b;
+}
+
+/* True if a 7ZBA archive contains an entry whose basename matches dll_base. */
+static int oap_arch_has_basename(const unsigned char *arch, size_t arch_len, const char *dll_base) {
+    if (!arch || arch_len < 8 || arch[0]!='7'||arch[1]!='Z'||arch[2]!='B'||arch[3]!='A') return 0;
+    uint32_t count = rd32(arch + 4);
+    if (count == 0 || count > 1000000) return 0;
+    if (arch_len < 8 + (size_t)16 * count) return 0;
+    size_t dlen = strlen(dll_base);
+    for (uint32_t i = 0; i < count; i++) {
+        uint32_t name_off = rd32(arch + 8 + (size_t)i * 16 + 0);
+        uint32_t name_len = rd32(arch + 8 + (size_t)i * 16 + 4);
+        if (name_off + name_len > arch_len || (name_len % 2) != 0) continue;
+        uint32_t boff = 0;
+        for (uint32_t k = 0; k + 1 < name_len; k += 2) {
+            unsigned char lo = arch[name_off + k];
+            unsigned char hi = arch[name_off + k + 1];
+            if (hi == 0 && (lo == '\\' || lo == '/')) boff = k + 2;
+        }
+        uint32_t blen = name_len - boff;
+        if (blen != dlen * 2) continue;
+        int ok = 1;
+        for (size_t k = 0; k < dlen; k++) {
+            unsigned char lo = arch[name_off + boff + (uint32_t)k * 2];
+            unsigned char hi = arch[name_off + boff + (uint32_t)k * 2 + 1];
+            if (hi != 0) { ok = 0; break; }
+            char a = (char)lo, b = dll_base[k];
+            if (a >= 'A' && a <= 'Z') a = (char)(a + 32);
+            if (b >= 'A' && b <= 'Z') b = (char)(b + 32);
+            if (a != b) { ok = 0; break; }
+        }
+        if (ok) return 1;
+    }
+    return 0;
+}
+
+typedef struct {
+    uint32_t desc_off;
+    uint32_t name_rva, oft_rva, ft_rva;
+    char dll[256];
+    int defer;
+} oap_impdesc;
+
+/* Build 7ZDI blob and strip matching import descriptors from exe. */
+static int oap_defer_archived_imports(oap_pe *exe, const unsigned char *arch, size_t arch_len,
+                                      unsigned char **out_blob, size_t *out_len) {
+    *out_blob = NULL; *out_len = 0;
+    if (!arch || arch_len < 8) return 0;
+    uint32_t imp_rva = rd32(exe->d + exe->datadir + 1 * 8);
+    uint32_t imp_size = rd32(exe->d + exe->datadir + 1 * 8 + 4);
+    if (!imp_rva) return 0;
+    uint32_t io = 0;
+    if (oap_rva_to_off(exe, imp_rva, &io) != 0) return 0;
+
+    oap_impdesc *list = NULL;
+    int n = 0, cap = 0;
+    uint32_t scan = io;
+    while (scan + 20 <= exe->len) {
+        uint32_t oft = rd32(exe->d + scan);
+        uint32_t nm  = rd32(exe->d + scan + 12);
+        uint32_t ft  = rd32(exe->d + scan + 16);
+        if (oft == 0 && ft == 0 && nm == 0) break;
+        if (n == cap) {
+            int nc = cap ? cap * 2 : 16;
+            oap_impdesc *nl = (oap_impdesc *)realloc(list, (size_t)nc * sizeof(oap_impdesc));
+            if (!nl) { free(list); return -1; }
+            list = nl; cap = nc;
+        }
+        oap_impdesc *d = &list[n++];
+        memset(d, 0, sizeof *d);
+        d->desc_off = scan;
+        d->name_rva = nm;
+        d->oft_rva = oft;
+        d->ft_rva = ft;
+        if (nm) oap_pe_cstr(exe, nm, d->dll, sizeof d->dll);
+        const char *base = oap_basename_a(d->dll);
+        d->defer = (base[0] && oap_arch_has_basename(arch, arch_len, base)) ? 1 : 0;
+        scan += 20;
+    }
+    int ndefer = 0;
+    for (int i = 0; i < n; i++) if (list[i].defer) ndefer++;
+    if (ndefer == 0) { free(list); return 0; }
+
+    /* Estimate pool + records generously, then fill. */
+    size_t cap_blob = 64;
+    for (int i = 0; i < n; i++) if (list[i].defer) {
+        cap_blob += strlen(oap_basename_a(list[i].dll)) + 1 + 12;
+        uint32_t thunk_rva = list[i].oft_rva ? list[i].oft_rva : list[i].ft_rva;
+        uint32_t toff = 0;
+        if (oap_rva_to_off(exe, thunk_rva, &toff) == 0) {
+            for (;;) {
+                uint64_t th = exe->is64 ? rd64(exe->d + toff) : (uint64_t)rd32(exe->d + toff);
+                if (th == 0) break;
+                cap_blob += 8 + 260;
+                toff += exe->is64 ? 8 : 4;
+            }
+        }
+    }
+    unsigned char *blob = (unsigned char *)malloc(cap_blob);
+    if (!blob) { free(list); return -1; }
+    memset(blob, 0, cap_blob);
+    blob[0]='7'; blob[1]='Z'; blob[2]='D'; blob[3]='I';
+    wr32(blob + 4, (uint32_t)ndefer);
+
+    /* String pool grows from the end of all fixed records. First compute record size. */
+    size_t rec_end = 8;
+    for (int i = 0; i < n; i++) if (list[i].defer) {
+        uint32_t thunk_rva = list[i].oft_rva ? list[i].oft_rva : list[i].ft_rva;
+        uint32_t toff = 0; uint32_t nimp = 0;
+        if (oap_rva_to_off(exe, thunk_rva, &toff) == 0) {
+            for (;;) {
+                uint64_t th = exe->is64 ? rd64(exe->d + toff) : (uint64_t)rd32(exe->d + toff);
+                if (th == 0) break;
+                nimp++; toff += exe->is64 ? 8 : 4;
+            }
+        }
+        rec_end += 12 + (size_t)nimp * 8;
+    }
+    size_t poff = rec_end;
+    size_t w = 8;
+
+    for (int i = 0; i < n; i++) {
+        if (!list[i].defer) continue;
+        const char *base = oap_basename_a(list[i].dll);
+        uint32_t name_off = (uint32_t)poff;
+        size_t bl = strlen(base);
+        if (poff + bl + 1 > cap_blob) { free(blob); free(list); return -1; }
+        memcpy(blob + poff, base, bl + 1);
+        poff += bl + 1;
+
+        uint32_t thunk_rva = list[i].oft_rva ? list[i].oft_rva : list[i].ft_rva;
+        uint32_t toff = 0;
+        uint32_t nimp = 0;
+        uint32_t kinds[4096];
+        uint32_t vals[4096];
+        if (oap_rva_to_off(exe, thunk_rva, &toff) == 0) {
+            for (;;) {
+                uint64_t th = exe->is64 ? rd64(exe->d + toff) : (uint64_t)rd32(exe->d + toff);
+                if (th == 0) break;
+                if (nimp >= 4096) break;
+                int is_ord = exe->is64 ? ((th & 0x8000000000000000ULL) != 0)
+                                       : ((th & 0x80000000u) != 0);
+                if (is_ord) {
+                    kinds[nimp] = 1;
+                    vals[nimp] = (uint32_t)(th & 0xFFFF);
+                } else {
+                    uint32_t nrva = (uint32_t)th;
+                    char nm[512]; nm[0] = 0;
+                    uint32_t noff = 0;
+                    if (oap_rva_to_off(exe, nrva, &noff) == 0 && noff + 2 < exe->len) {
+                        size_t k = 0;
+                        while (noff + 2 + k < exe->len && exe->d[noff + 2 + k] && k + 1 < sizeof nm) {
+                            nm[k] = (char)exe->d[noff + 2 + k]; k++;
+                        }
+                        nm[k] = 0;
+                    }
+                    kinds[nimp] = 0;
+                    vals[nimp] = (uint32_t)poff;
+                    size_t nl = strlen(nm);
+                    if (poff + nl + 1 > cap_blob) { free(blob); free(list); return -1; }
+                    memcpy(blob + poff, nm, nl + 1);
+                    poff += nl + 1;
+                }
+                nimp++;
+                toff += exe->is64 ? 8 : 4;
+            }
+        }
+        wr32(blob + w + 0, name_off);
+        wr32(blob + w + 4, list[i].ft_rva ? list[i].ft_rva : list[i].oft_rva);
+        wr32(blob + w + 8, nimp);
+        w += 12;
+        for (uint32_t j = 0; j < nimp; j++) {
+            wr32(blob + w + 0, kinds[j]);
+            wr32(blob + w + 4, vals[j]);
+            w += 8;
+        }
+        fprintf(stderr, "onramadv: defer import %s (%u funcs) -> 7ZDI\n", base, nimp);
+    }
+
+    /* Compact import table: drop deferred descriptors. */
+    uint32_t dst = io;
+    for (int i = 0; i < n; i++) {
+        if (list[i].defer) continue;
+        if (dst != list[i].desc_off)
+            memmove(exe->d + dst, exe->d + list[i].desc_off, 20);
+        dst += 20;
+    }
+    memset(exe->d + dst, 0, 20);
+    uint32_t new_size = (dst + 20) - io;
+    if (imp_size != 0) wr32(exe->d + exe->datadir + 1 * 8 + 4, new_size);
+    /* Invalidate bound imports (data directory 11). */
+    wr32(exe->d + exe->datadir + 11 * 8, 0);
+    wr32(exe->d + exe->datadir + 11 * 8 + 4, 0);
+
+    free(list);
+    *out_blob = blob;
+    *out_len = poff;
+    fprintf(stderr, "onramadv: 7ZDI %d deferred DLL(s), %u bytes\n", ndefer, (unsigned)*out_len);
+    (void)oap_ascii_ieq;
+    return 0;
+}
+
+/* Remove <dependency>…</dependency> blocks from an embedded RT_MANIFEST whose
+ * assemblyIdentity name matches a deferred DLL basename (without .dll).
+ * SxS activation runs before TLS callbacks, so a leftover mozglue dependency
+ * would still fail even after import stripping. */
+static int oap_manifest_strip_deferred(oap_pe *exe, const unsigned char *def_blob, size_t def_len) {
+    if (!def_blob || def_len < 8 || def_blob[0]!='7'||def_blob[1]!='Z'||def_blob[2]!='D'||def_blob[3]!='I')
+        return 0;
+    uint32_t count = rd32(def_blob + 4);
+    if (!count) return 0;
+
+    /* Collect assembly names = DLL basename without .dll (case-insensitive match later). */
+    char names[64][256];
+    int nn = 0;
+    uint32_t off = 8;
+    for (uint32_t i = 0; i < count && nn < 64; i++) {
+        if (off + 12 > def_len) break;
+        uint32_t name_off = rd32(def_blob + off + 0);
+        uint32_t nimp = rd32(def_blob + off + 8);
+        off += 12 + nimp * 8;
+        if (name_off >= def_len) continue;
+        const char *dll = (const char *)(def_blob + name_off);
+        size_t L = strlen(dll);
+        if (L >= 4 && (dll[L-4]=='.') &&
+            ((dll[L-3]|32)=='d') && ((dll[L-2]|32)=='l') && ((dll[L-1]|32)=='l'))
+            L -= 4;
+        if (L >= sizeof names[0]) L = sizeof names[0] - 1;
+        memcpy(names[nn], dll, L);
+        names[nn][L] = 0;
+        nn++;
+    }
+    if (!nn) return 0;
+
+    /* Locate RT_MANIFEST (type 24) via resource directory — shallow walk. */
+    uint32_t res_rva = rd32(exe->d + exe->datadir + 2 * 8);
+    if (!res_rva) return 0;
+    uint32_t res_off = 0;
+    if (oap_rva_to_off(exe, res_rva, &res_off) != 0) return 0;
+
+    /* We do a byte scan for the UTF-8/ASCII manifest payload inside the PE and
+     * edit dependency blocks in place (shrink by overwriting with spaces).
+     * Full resource-tree walk is brittle across toolchains; the XML is unique. */
+    int stripped = 0;
+    for (uint32_t p = 0; p + 64 < exe->len; p++) {
+        if (exe->d[p] != '<' || exe->d[p+1] != '?' ) continue;
+        if (p + 20 < exe->len && memcmp(exe->d + p, "<?xml", 5) != 0) continue;
+        /* find </assembly> end */
+        uint32_t end = p;
+        while (end + 12 < exe->len) {
+            if (memcmp(exe->d + end, "</assembly>", 11) == 0) { end += 11; break; }
+            end++;
+            if (end - p > 1024 * 1024) { end = 0; break; }
+        }
+        if (!end || end <= p) continue;
+        /* Within [p,end), remove dependency blocks mentioning our names. */
+        uint32_t i = p;
+        while (i + 20 < end) {
+            if (memcmp(exe->d + i, "<dependency>", 12) != 0 &&
+                memcmp(exe->d + i, "<dependency ", 12) != 0) { i++; continue; }
+            uint32_t dep_start = i;
+            uint32_t dep_end = i;
+            while (dep_end + 14 < end) {
+                if (memcmp(exe->d + dep_end, "</dependency>", 13) == 0) { dep_end += 13; break; }
+                dep_end++;
+            }
+            if (dep_end <= dep_start + 13) { i++; continue; }
+            /* Does this block name one of our assemblies? */
+            int hit = 0;
+            for (int ni = 0; ni < nn && !hit; ni++) {
+                size_t nl = strlen(names[ni]);
+                for (uint32_t j = dep_start; j + nl < dep_end; j++) {
+                    int ok = 1;
+                    for (size_t k = 0; k < nl; k++) {
+                        char a = (char)exe->d[j + k], b = names[ni][k];
+                        if (a >= 'A' && a <= 'Z') a = (char)(a + 32);
+                        if (b >= 'A' && b <= 'Z') b = (char)(b + 32);
+                        if (a != b) { ok = 0; break; }
+                    }
+                    if (!ok) continue;
+                    /* require name="..." style context */
+                    if (j > dep_start + 4) {
+                        /* look back for name */
+                        int saw = 0;
+                        for (int b = 1; b < 24 && (int)j - b >= (int)dep_start; b++) {
+                            char c = (char)exe->d[j - b];
+                            if (c == '=') { saw = 1; break; }
+                            if (c == '<') break;
+                        }
+                        if (saw) { hit = 1; break; }
+                    }
+                }
+            }
+            if (hit) {
+                memset(exe->d + dep_start, ' ', dep_end - dep_start);
+                stripped++;
+                i = dep_end;
+            } else {
+                i = dep_end;
+            }
+        }
+        if (stripped) {
+            fprintf(stderr, "onramadv: stripped %d SxS dependency block(s) from embedded manifest\n", stripped);
+            return 0;
+        }
+    }
+    (void)res_off;
+    return 0;
+}
+
 /* ---- main pack: port of pack_onramadv.py build() ----
  * main_exe: PE32 or PE32+ EXE to inject into (becomes the container).
  * runtime_dll: matching-bitness rt2 (exports zbox_tls_cb + g_cfg).
@@ -634,17 +964,19 @@ int oap_pack(const char *main_exe, const char *runtime_dll, const char *out_exe,
             memset(buf + buf_len, 0, buf_cap - buf_len);
         }
     }
-    for (int i = 0; i < n_existing; i++) {
-        if (exe.is64) wr64(buf + cb_off + i * 8, rd64(existing_cbs + i * 8));
-        else wr32(buf + cb_off + i * 4, rd32(existing_cbs + i * 4));
-    }
-    if (exe.is64) {
-        wr64(buf + cb_off + n_existing * 8, my_cb_va);
-        wr64(buf + cb_off + (n_existing + 1) * 8, 0);
-    } else {
-        wr32(buf + cb_off + n_existing * 4, (uint32_t)my_cb_va);
-        wr32(buf + cb_off + (n_existing + 1) * 4, 0);
-    }
+    /* Our runtime callback MUST run first: deferred imports fill the IAT
+         * before any original TLS callback can call into archived DLLs. */
+        if (exe.is64) {
+            wr64(buf + cb_off + 0, my_cb_va);
+            for (int i = 0; i < n_existing; i++)
+                wr64(buf + cb_off + (1 + i) * 8, rd64(existing_cbs + i * 8));
+            wr64(buf + cb_off + (n_existing + 1) * 8, 0);
+        } else {
+            wr32(buf + cb_off + 0, (uint32_t)my_cb_va);
+            for (int i = 0; i < n_existing; i++)
+                wr32(buf + cb_off + (1 + i) * 4, rd32(existing_cbs + i * 4));
+            wr32(buf + cb_off + (n_existing + 1) * 4, 0);
+        }
     buf_len = cb_off + cb_bytes_len;
     uint64_t new_cb_va = inject_addr + cb_off;
 
@@ -710,22 +1042,52 @@ int oap_pack(const char *main_exe, const char *runtime_dll, const char *out_exe,
         memcpy(buf + arch_off, arch, arch_len);
         buf_len = need;
         arch_va = inject_addr + arch_off;
+
+        /* Strip static imports of archived DLLs and build 7ZDI for the runtime. */
+        unsigned char *def_blob = NULL;
+        size_t def_len = 0;
+        if (oap_defer_archived_imports(&exe, arch, arch_len, &def_blob, &def_len) != 0) {
+            fprintf(stderr, "onramadv: failed building deferred imports\n"); goto done;
+        }
+        if (def_blob && def_len)
+            oap_manifest_strip_deferred(&exe, def_blob, def_len);
+        uint32_t def_off = 0;
+        if (def_blob && def_len) {
+            def_off = oap_align_up((uint32_t)buf_len, 16);
+            uint32_t need2 = def_off + (uint32_t)def_len;
+            if (need2 > buf_cap) {
+                buf_cap = need2;
+                unsigned char *nb = (unsigned char *)realloc(buf, buf_cap);
+                if (!nb) { fprintf(stderr, "onramadv: out of memory embedding 7ZDI\n"); free(def_blob); goto done; }
+                buf = nb;
+                memset(buf + buf_len, 0, buf_cap - buf_len);
+            }
+            memcpy(buf + def_off, def_blob, def_len);
+            buf_len = need2;
+        }
+        free(def_blob); def_blob = NULL;
+
         uint32_t cfg_rva = 0;
         if (oap_pe_export_rva(&rt, "g_cfg", &cfg_rva) != 0) {
             fprintf(stderr, "onramadv: g_cfg export not found in runtime\n"); goto done;
         }
-        if (cfg_rva + 12 > buf_len) {
+        /* CZB1: 20 bytes; CZB2: 32 bytes (with def_va/def_size). */
+        uint32_t cfg_need = exe.is64 ? 32u : 20u;
+        if (cfg_rva + cfg_need > buf_len) {
             fprintf(stderr, "onramadv: g_cfg past end of runtime image\n"); goto done;
         }
         uint32_t cfg_magic = rd32(buf + cfg_rva);
+        uint64_t def_va = def_off ? (inject_addr + def_off) : 0;
         if (exe.is64) {
             if (cfg_magic != 0x325A4243u) {
                 fprintf(stderr, "onramadv: g_cfg magic mismatch for PE32+ (got 0x%08X, want CZB2)\n", cfg_magic);
                 goto done;
             }
-            if (cfg_rva + 16 > buf_len) { fprintf(stderr, "onramadv: g_cfg CZB2 truncated\n"); goto done; }
             wr32(buf + cfg_rva + 4, (uint32_t)arch_len);
             wr64(buf + cfg_rva + 8, arch_va);
+            wr64(buf + cfg_rva + 16, def_va);
+            wr32(buf + cfg_rva + 24, (uint32_t)def_len);
+            wr32(buf + cfg_rva + 28, 0);
         } else {
             if (cfg_magic != 0x315A4243u) {
                 fprintf(stderr, "onramadv: g_cfg magic mismatch for PE32 (got 0x%08X, want CZB1)\n", cfg_magic);
@@ -733,9 +1095,14 @@ int oap_pack(const char *main_exe, const char *runtime_dll, const char *out_exe,
             }
             wr32(buf + cfg_rva + 4, (uint32_t)arch_va);
             wr32(buf + cfg_rva + 8, (uint32_t)arch_len);
+            wr32(buf + cfg_rva + 12, (uint32_t)def_va);
+            wr32(buf + cfg_rva + 16, (uint32_t)def_len);
         }
         fprintf(stderr, "onramadv: archive %u bytes at VA 0x%llX (g_cfg @.7zrt+0x%X)\n",
                 (uint32_t)arch_len, (unsigned long long)arch_va, cfg_rva);
+        if (def_va)
+            fprintf(stderr, "onramadv: 7ZDI at VA 0x%llX (%u bytes)\n",
+                    (unsigned long long)def_va, (unsigned)def_len);
     }
 
     /* --- 5c. embed the unpacker script + discoverability marker ---
