@@ -57,6 +57,7 @@
 #define IDC_LOG         1012
 #define IDC_STATUS      1013
 #define IDC_PACK        1014
+#define IDC_CLEARALL    1015
 
 /* ---- menu command IDs ---- */
 #define IDM_SELMAIN   300
@@ -86,6 +87,7 @@ enum {
     S_OPTS_TITLE, S_OPT_LEVEL, S_OPT_EXTRACT, S_OPT_ONCE, S_OPT_ALWAYS, S_OPT_HASH,
     S_OPT_ONRAM, S_OPT_DEL, S_OPT_NOASLR, S_BTN_OK, S_CANCEL, S_RENAME,
     S_HELP_TEXT, S_ABOUT_TEXT,
+    S_CLEARALL, S_CONFIRM_CLEAR,
     S_COUNT
 };
 
@@ -122,6 +124,8 @@ static const wchar_t *g_str[3][S_COUNT] = {
         L"7zBox v1.0\nEnigma Virtual Box style EXE packer.\n\n"
         L"Bundles 7-Zip (LGPL) - see \"Bundled 7-Zip license\".\n"
         L"(c) k25c2yf - MITNC-1.0",
+        L"Clear all",
+        L"Remove all %d file(s) from the list?",
     },
     { /* Traditional Chinese */
         L"7zBox - 將檔案封包成單一 EXE",
@@ -152,6 +156,8 @@ static const wchar_t *g_str[3][S_COUNT] = {
         L"7zBox v1.0\nEnigma Virtual Box 型 EXE 打包器。\n\n"
         L"捆綁 7-Zip（LGPL）- 見「捆綁的 7-Zip 授權」。\n"
         L"(c) k25c2yf - MITNC-1.0",
+        L"全部清除",
+        L"確定要清除全部 %d 個檔案？",
     },
     { /* Simplified Chinese */
         L"7zBox - 将文件封包成单一 EXE",
@@ -182,6 +188,8 @@ static const wchar_t *g_str[3][S_COUNT] = {
         L"7zBox v1.0\nEnigma Virtual Box 型 EXE 打包器。\n\n"
         L"捆绑 7-Zip（LGPL）- 见「捆绑的 7-Zip 授权」。\n"
         L"(c) k25c2yf - MITNC-1.0",
+        L"全部清除",
+        L"确定要清除全部 %d 个文件？",
     },
 };
 
@@ -201,6 +209,7 @@ static HWND g_hBrowseMain = NULL, g_hBrowseOut = NULL;
 static HWND g_hMainEdit = NULL, g_hOutEdit = NULL;
 static HWND g_hHint = NULL, g_hAdd = NULL, g_hEdit = NULL, g_hRem = NULL, g_hOpts = NULL;
 static HWND g_hLog = NULL, g_hStatus = NULL, g_hPack = NULL;
+static HWND g_hClearAll = NULL;
 
 /* file-options dialog state */
 static int g_opt_level = 9;    /* 0..9 */
@@ -583,6 +592,21 @@ static void btn_remove(void) {
     TreeView_DeleteItem(g_hTree, sel);
 }
 
+/* Remove every entry from the file list (asks for confirmation first). */
+static void btn_clear_all(void) {
+    int count = 0;
+    for (HTREEITEM c = TreeView_GetChild(g_hTree, g_hRoot); c;
+         c = TreeView_GetNextSibling(g_hTree, c))
+        count++;
+    if (count == 0) return;
+    wchar_t msg[192];
+    swprintf(msg, 192, S(S_CONFIRM_CLEAR), count);
+    if (MessageBoxW(g_hMain, msg, L"7zBox", MB_YESNO | MB_ICONQUESTION) != IDYES)
+        return;
+    tree_clear_all();
+    set_status(S(S_READY));
+}
+
 /* ---- generic modal runner + prompt dialog ---- */
 
 static int g_modal_done = 0;
@@ -962,6 +986,7 @@ static void apply_lang(void) {
     set_text(g_hEdit, S(S_EDIT));
     set_text(g_hRem, S(S_REMOVE));
     set_text(g_hOpts, S(S_OPTS));
+    set_text(g_hClearAll, S(S_CLEARALL));
     set_text(g_hPack, S(S_PACK));
     set_text(g_hStatus, S(S_READY));
     TCITEMW ti;
@@ -984,8 +1009,8 @@ static void apply_lang(void) {
 }
 
 static void show_page(int files) {
-    HWND p1[] = { g_hTree, g_hHint, g_hAdd, g_hEdit, g_hRem, g_hOpts };
-    for (int i = 0; i < 6; i++)
+    HWND p1[] = { g_hTree, g_hHint, g_hAdd, g_hEdit, g_hRem, g_hOpts, g_hClearAll };
+    for (int i = 0; i < 7; i++)
         ShowWindow(p1[i], files ? SW_SHOW : SW_HIDE);
     ShowWindow(g_hLog, files ? SW_HIDE : SW_SHOW);
 }
@@ -1478,6 +1503,8 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                       196, 424, 72, 26, h, (HMENU)IDC_REMOVE, g_hinst, NULL);
         g_hOpts = CreateWindowW(L"BUTTON", L"", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
                       274, 424, 92, 26, h, (HMENU)IDC_OPTS, g_hinst, NULL);
+        g_hClearAll = CreateWindowW(L"BUTTON", L"", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+                      372, 424, 92, 26, h, (HMENU)IDC_CLEARALL, g_hinst, NULL);
         /* Page 2: log */
         g_hLog = CreateWindowW(L"EDIT", L"",
                       WS_CHILD | WS_BORDER | ES_MULTILINE |
@@ -1509,6 +1536,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         case IDC_EDIT:        btn_edit();        return 0;
         case IDC_REMOVE:      btn_remove();      return 0;
         case IDC_OPTS:        open_options();    return 0;
+        case IDC_CLEARALL:    btn_clear_all();   return 0;
         case IDC_PACK:        do_pack();         return 0;
         case IDM_SELMAIN:     browse_main_exe(); return 0;
         case IDM_SAVEAS:      browse_output();   return 0;
