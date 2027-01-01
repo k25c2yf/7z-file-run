@@ -89,6 +89,15 @@ tests/             small test programs (DLL dependency, config persistence)
 SPEC.md            design specification
 ```
 
+## Known limitations
+
+- **Protected / packed main EXEs** (VMProtect, Themida, and similar integrity
+  checkers) are **not supported**. Packing changes the PE (extra section, TLS
+  callback). Those protectors treat that as tampering and abort — Enigma
+  Virtual Box hits the same wall. DiskGenius 6.x is one confirmed example.
+- ONRAM-adv is experimental. Prefer disk / ONRAM mode for production packs
+  unless you specifically need the in-process model.
+
 ## Dependencies
 
 - [LZMA SDK](https://www.7-zip.org/sdk.html) 26.06 (loader build)

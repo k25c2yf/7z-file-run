@@ -180,6 +180,7 @@ typedef NTSTATUS (NTAPI *PFN_NtQueryFullAttributesFile)(OBJATTR_NT*, FILENETOPEN
 typedef NTSTATUS (NTAPI *PFN_NtCreateSection)(PHANDLE_NT, ULONG_NT, OBJATTR_NT*, long long*, ULONG_NT, ULONG_NT, HANDLE);
 typedef NTSTATUS (NTAPI *PFN_NtFlushBuffersFile)(HANDLE, IOSTAT_NT*);
 typedef NTSTATUS (NTAPI *PFN_NtQueryVolumeInformationFile)(HANDLE, IOSTAT_NT*, PVOID_NT, ULONG_NT, ULONG_NT);
+typedef NTSTATUS (NTAPI *PFN_NtQueryDirectoryFile)(HANDLE, HANDLE, PVOID_NT, PVOID_NT, IOSTAT_NT*, PVOID_NT, ULONG_NT, ULONG_NT, UCHAR_NT, UNISTR_NT*, UCHAR_NT);
 typedef NTSTATUS (NTAPI *PFN_NtWriteFile)(HANDLE, HANDLE, PVOID_NT, PVOID_NT, IOSTAT_NT*, PVOID_NT, ULONG_NT, long long*, ULONG_NT*);
 typedef NTSTATUS (NTAPI *PFN_NtDeviceIoControlFile)(HANDLE, HANDLE, PVOID_NT, PVOID_NT, IOSTAT_NT*, ULONG_NT, PVOID_NT, ULONG_NT, PVOID_NT, ULONG_NT);
 typedef NTSTATUS (NTAPI *PFN_NtMapViewOfSection)(HANDLE, HANDLE, void**, ULONG_NT, ULONG_NT, long long*, ULONG_NT*, ULONG_NT, ULONG_NT, ULONG_NT);
@@ -196,6 +197,7 @@ static UPTR real_NtQueryFullAttributesFile = 0;
 static UPTR real_NtCreateSection = 0;
 static UPTR real_NtFlushBuffersFile = 0;
 static UPTR real_NtQueryVolumeInformationFile = 0;
+static UPTR real_NtQueryDirectoryFile = 0;
 static UPTR real_NtWriteFile = 0;
 static UPTR real_NtDeviceIoControlFile = 0;
 static PFN_NtMapViewOfSection   pfn_NtMapViewOfSection = 0;
@@ -221,6 +223,10 @@ static PFN_FindNextFileW     api_FindNextFileW = 0;
 static PFN_FindClose         api_FindClose = 0;
 static PFN_GetModuleFileNameW api_GetModuleFileNameW = 0;
 static PFN_GetFileType       api_GetFileType = 0;
+
+/* Full-path diagnostic logging (defined near diag_str; runtime-gated by g_diagH,
+ * which stays 0 in release builds). */
+static void diag_path(const char *api, const wchar_t *path, DWORD plen, long idx);
 
 /* ---- LZMA SDK minimal declarations (ABI-compatible with LzmaDec.h) ----
  * LzmaDec.c is compiled separately (host mode) and linked in; it only needs
@@ -383,6 +389,20 @@ static void compute_exeDir(void){
     g_exeDir[g_exeDirLen] = 0;
 }
 
+/* Build an absolute exeDir\fn path into `out` (capacity `outcap` wchars).
+ * Returns `out` on success, 0 if exeDir is unavailable or it would overflow.
+ * Used so diag/prog logs land next to the container EXE regardless of CWD. */
+static wchar_t *exedir_path(wchar_t *out, DWORD outcap, const wchar_t *fn){
+    DWORD fl = 0; while(fn[fl]) fl++;
+    if(!g_exeDirLen || g_exeDirLen + 1 + fl + 1 > outcap) return 0;
+    DWORD i = 0;
+    for(; i < g_exeDirLen; i++) out[i] = g_exeDir[i];
+    out[i++] = '\\';
+    for(DWORD j = 0; j < fl; j++) out[i++] = fn[j];
+    out[i] = 0;
+    return out;
+}
+
 /* Full-path match: strip the exeDir prefix from `path`, compare the remainder
  * against the archive's relative name (case-insensitive). EVB model.
  * Length-based: `path` need not be null-terminated (Nt detours pass the raw
@@ -445,6 +465,11 @@ static VHSLOT *vh_slot(HANDLE h){
     return 0;
 }
 
+/* Fwd decls: export-table fallback for protected EXEs (defined below). */
+static UPTR export_addr(UPTR base, const char *fn);
+static UPTR ntdll_base(void);
+static UPTR kernel32_base(void);
+
 static UPTR *iat_slot(UPTR exeBase, const char *dllName, const char *funcName){
     IMAGE_DOS_HEADER *dos = (IMAGE_DOS_HEADER*)exeBase;
     if(dos->e_magic != 0x5A4D) return 0;
@@ -460,11 +485,20 @@ static UPTR *iat_slot(UPTR exeBase, const char *dllName, const char *funcName){
     for(; imp->name; imp++){
         if(stricmp_a((const char*)(exeBase + imp->name), dllName) != 0) continue;
         DWORD thunkRva = imp->origFirstThunk ? imp->origFirstThunk : imp->firstThunk;
+        if(!thunkRva) continue;
+        /* If a protector stripped the ILT (origFirstThunk==0) we end up walking the
+         * IAT, whose entries hold RESOLVED function addresses (high on x64, >=
+         * SizeOfImage on x86), not IMAGE_IMPORT_BY_NAME RVAs. Dereferencing those as
+         * name pointers faults. Skip non-RVA entries; resolve_from_iat falls back to
+         * export-table resolution. */
+        int fromIat = (imp->origFirstThunk == 0);
+        DWORD imgSize = *(DWORD*)(opt + 56);   /* SizeOfImage: same offset in PE32/PE32+ */
 #ifdef _WIN64
         unsigned long long *thunk = (unsigned long long*)(exeBase + thunkRva);
         UPTR *iat = (UPTR*)(exeBase + imp->firstThunk);
         for(int i=0; thunk[i]; i++){
             if(thunk[i] & 0x8000000000000000ULL) continue;
+            if(fromIat && (thunk[i] >= 0x100000000ULL || thunk[i] >= imgSize)) continue;
             IMAGE_IMPORT_BY_NAME *ibn = (IMAGE_IMPORT_BY_NAME*)(exeBase + (DWORD)thunk[i]);
             if(stricmp_a((const char*)ibn->name, funcName)==0) return &iat[i];
         }
@@ -473,6 +507,7 @@ static UPTR *iat_slot(UPTR exeBase, const char *dllName, const char *funcName){
         UPTR *iat = (UPTR*)(exeBase + imp->firstThunk);
         for(int i=0; thunk[i]; i++){
             if(thunk[i] & 0x80000000) continue;
+            if(fromIat && thunk[i] >= imgSize) continue;
             IMAGE_IMPORT_BY_NAME *ibn = (IMAGE_IMPORT_BY_NAME*)(exeBase + thunk[i]);
             if(stricmp_a((const char*)ibn->name, funcName)==0) return &iat[i];
         }
@@ -481,9 +516,49 @@ static UPTR *iat_slot(UPTR exeBase, const char *dllName, const char *funcName){
     return 0;
 }
 
+/* A protector (e.g. VMProtect) strips the import table's ILT
+ * (OriginalFirstThunk==0) while keeping the IAT; a normal EXE always has a
+ * valid ILT. Detect this once so resolve_from_iat only uses the export-table
+ * fallback for protected EXEs. For a normal EXE a NULL result is a meaningful
+ * signal ("host does not import this function, use the Nt fallback path" --
+ * e.g. cfm_ram picks the NtCreateSection path when api_CreateFileMappingW is
+ * NULL), so we must NOT resolve such functions from the export table. */
+static int g_protChecked = 0;
+static int g_protFlag = 0;
+static int exe_is_protected(UPTR exeBase){
+    if(g_protChecked) return g_protFlag;
+    g_protChecked = 1;
+    g_protFlag = 0;
+    if(!exeBase) return 0;
+    IMAGE_DOS_HEADER *dos = (IMAGE_DOS_HEADER*)exeBase;
+    if(dos->e_magic != 0x5A4D) return 0;
+    BYTE *pe = (BYTE*)exeBase + dos->e_lfanew;
+    if(pe[0]!='P'||pe[1]!='E') return 0;
+    BYTE *opt = pe + 4 + sizeof(IMAGE_FILE_HEADER);
+    WORD magic = *(WORD*)opt;
+    DWORD dataDirOff = (magic==0x10B) ? 96 : (magic==0x20B) ? 112 : 0;
+    if(!dataDirOff) return 0;
+    IMAGE_DATA_DIRECTORY *dd = (IMAGE_DATA_DIRECTORY*)(opt + dataDirOff);
+    if(!dd[1].va) return 0;
+    IMAGE_IMPORT_DESCRIPTOR *imp = (IMAGE_IMPORT_DESCRIPTOR*)(exeBase + dd[1].va);
+    for(; imp->name; imp++){
+        if(imp->origFirstThunk == 0){ g_protFlag = 1; break; }
+    }
+    return g_protFlag;
+}
+
 static UPTR resolve_from_iat(UPTR exeBase, const char *dll, const char *fn){
     UPTR *s = iat_slot(exeBase, dll, fn);
-    return s ? *s : 0;
+    if(s && *s) return *s;
+    /* Export-table fallback ONLY for protected EXEs (import table stripped).
+     * For normal EXEs keep the NULL signal so callers can detect "host does
+     * not import this" and pick their Nt fallback path. */
+    if(!exe_is_protected(exeBase)) return 0;
+    static UPTR k32 = 0, ntd = 0;
+    UPTR mod = 0;
+    if(stricmp_a(dll, "KERNEL32.dll") == 0){ if(!k32) k32 = kernel32_base(); mod = k32; }
+    else if(stricmp_a(dll, "NTDLL.dll") == 0){ if(!ntd) ntd = ntdll_base(); mod = ntd; }
+    return mod ? export_addr(mod, fn) : 0;
 }
 
 /* ---- host allocation: VirtualAlloc primary, NtAllocateVirtualMemory fallback ----
@@ -866,11 +941,22 @@ static int has_wildcard(const wchar_t *s){
 typedef HANDLE (NTAPI *PFN_FindFirstFileExW)(LPCWSTR, int, void*, int, void*, DWORD);
 static PFN_FindFirstFileExW api_FindFirstFileExW = 0;
 static HANDLE NTAPI hook_FindFirstFileExW(LPCWSTR pat, int lvl, void *fd, int op, void *filt, DWORD fl){
+#ifdef ZBOX_DEBUG
+    if(pat){ DWORD pl=0; while(pat[pl]) pl++; diag_path(has_wildcard(pat)?"FX*":"FX", pat, pl, 0); }
+#endif
     if(api_FindFirstFileExW) return api_FindFirstFileExW(pat, lvl, fd, op, filt, fl);
     set_last_error(2); return INVALID_HANDLE_VALUE;
 }
 
 static HANDLE NTAPI hook_FindFirstFileW(LPCWSTR pat, FIND_DATA *fd){
+#ifdef ZBOX_DEBUG
+    if(pat){
+        DWORD pl=0; while(pat[pl]) pl++;
+        int hw = has_wildcard(pat);
+        int fidx = hw ? -1 : find_file(pat);
+        diag_path(hw ? "FW" : (fidx>=0 ? "FH" : "FM"), pat, pl, fidx);
+    }
+#endif
     if(pat && fd && !has_wildcard(pat)){
         int idx = find_file(pat);
         if(idx >= 0){
@@ -916,7 +1002,9 @@ static BOOL NTAPI hook_FindClose(HANDLE h){
 static void write_prog(int step){
 #ifdef ZBOX_DEBUG
     if(!(api_CreateFileW && api_WriteFile && api_CloseHandle)) return;
-    wchar_t path[] = { 'z','b','o','x','_','p','r','o','g','.','t','x','t',0 };
+    wchar_t path[560];
+    wchar_t fn[] = { 'z','b','o','x','_','p','r','o','g','.','t','x','t',0 };
+    if(!exedir_path(path, 560, fn)) return;
     HANDLE h = api_CreateFileW(path, GENERIC_WRITE, 0, 0, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, 0);
     if(h == INVALID_HANDLE_VALUE || h == 0) return;
     char b[8]; int n=0; b[n++]='0'+(step/10); b[n++]='0'+(step%10); b[n++]='\n';
@@ -1077,6 +1165,7 @@ static UPTR export_addr(UPTR base, const char *fn){
  * (defined earlier) also logs through them. */
 static void diag_str(const char *s, int n);
 static void diag_hex(const char *tag, unsigned long v);
+static void diag_hex64(const char *tag, unsigned long long v);
 static void diag_sp(const char *tag);
 static void diag_esp(const char *tag);
 static void nt_log_mpg(char api, const wchar_t *path, DWORD plen, ULONG_NT access, int idx);
@@ -1086,6 +1175,24 @@ static void nt_log_mpg(char api, const wchar_t *path, DWORD plen, ULONG_NT acces
 static BYTE *alloc_near(UPTR target, unsigned size){
     PFN_VirtualAlloc pVA = (PFN_VirtualAlloc)resolve_from_iat(g_exeBase, "KERNEL32.dll", "VirtualAlloc");
     PFN_VirtualFree pVF = (PFN_VirtualFree)resolve_from_iat(g_exeBase, "KERNEL32.dll", "VirtualFree");
+#ifdef ZBOX_DEBUG
+    diag_hex("VA", (unsigned long)pVA);
+    diag_hex("VF", (unsigned long)pVF);
+    diag_hex("PB", (unsigned long)exe_is_protected(g_exeBase));
+    diag_hex("K3", (unsigned long)kernel32_base());
+#endif
+    if(!pVA){
+        /* Fallback: resolve VirtualAlloc straight from kernel32's export table.
+         * resolve_from_iat's export fallback is gated on exe_is_protected(); a
+         * protected EXE whose import dir was fully stripped can slip past that
+         * gate, so try the direct path here too (mirrors the TLS-callback
+         * fallback). */
+        UPTR k32 = kernel32_base();
+        if(k32) pVA = (PFN_VirtualAlloc)export_addr(k32, "VirtualAlloc");
+#ifdef ZBOX_DEBUG
+        diag_hex("VA2", (unsigned long)pVA);
+#endif
+    }
     if(!pVA) return 0;
     UPTR page = target & ~(UPTR)0xFFFF;
     for(int step = 0; step < 0x2000; step++){
@@ -1137,15 +1244,38 @@ static int install_hook(UPTR target, UPTR detour, UPTR *orig){
             *(DWORD*)(tramp+stolen+1)=(DWORD)back_rel;
         }
     }
-    long long fwd_rel = (long long)detour - (long long)(target + 5);
-    if(fwd_rel < -0x80000000LL || fwd_rel > 0x7FFFFFFFLL) return 0;
     int patch_len = stolen > 5 ? stolen : 5;
 #else
     tramp[5]=0xE9;
     *(DWORD*)(tramp+6)=(DWORD)((target + 5) - ((UPTR)tramp + 10));
     int patch_len = 5;
-    long long fwd_rel = (long long)detour - (long long)(target + 5);
 #endif
+    /* Decide where the target's 5-byte E9 jmp points. If the detour is within
+     * +/-2GB, jump straight to it. Otherwise - the manually-mapped runtime can
+     * land far from ntdll - place a 10-byte gate (FF 25 00000000 + detour, an
+     * indirect jmp with no range limit) inside the trampoline that alloc_near
+     * put near the target, and jump target->gate instead. */
+    long long fwd_rel = (long long)detour - (long long)(target + 5);
+#ifdef ZBOX_DEBUG
+    diag_hex64("DET", (unsigned long long)detour);
+    diag_hex64("TGT", (unsigned long long)target);
+    diag_hex64("FWD", (unsigned long long)fwd_rel);
+    diag_hex64("TR",  (unsigned long long)(UPTR)tramp);
+#endif
+    UPTR jmp_dest = detour;
+    if(fwd_rel < -0x80000000LL || fwd_rel > 0x7FFFFFFFLL){
+        long long tramp_rel = (long long)(UPTR)tramp - (long long)target;
+        if(tramp_rel < -0x70000000LL || tramp_rel > 0x70000000LL) return 0; /* random fallback: no near gate possible */
+        BYTE *gate = tramp + 32;
+        gate[0]=0xFF; gate[1]=0x25; gate[2]=0; gate[3]=0; gate[4]=0; gate[5]=0;
+        *(unsigned long long*)(gate+6) = detour;
+        jmp_dest = (UPTR)gate;
+#ifdef ZBOX_DEBUG
+        diag_hex64("GATE", (unsigned long long)(UPTR)gate);
+#endif
+    }
+    long long fwd2 = (long long)jmp_dest - (long long)(target + 5);
+    if(fwd2 < -0x80000000LL || fwd2 > 0x7FFFFFFFLL) return 0;
     diag_str("e", 1);
     {
         DWORD oldp=0;
@@ -1153,7 +1283,7 @@ static int install_hook(UPTR target, UPTR detour, UPTR *orig){
             api_VirtualProtect((LPVOID)target, (SIZE_T_NT)patch_len, PAGE_EXECUTE_READWRITE, &oldp);
         diag_str("f", 1);
         t[0]=0xE9;
-        *(DWORD*)(t+1)=(DWORD)fwd_rel;
+        *(DWORD*)(t+1)=(DWORD)fwd2;
         for(int i=5; i<stolen; i++) t[i]=0x90;
         if(api_VirtualProtect)
             api_VirtualProtect((LPVOID)target, (SIZE_T_NT)patch_len, oldp ? oldp : PAGE_EXECUTE_READWRITE, &oldp);
@@ -1166,6 +1296,542 @@ static int install_hook(UPTR target, UPTR detour, UPTR *orig){
     diag_str("i", 1);
     return 1;
 }
+
+#ifdef ZBOX_DEBUG
+/* ================= dialog-creation hooks (diagnostic) =================
+ * DiskGenius container shows a "Prompt" dialog that the bare EXE never
+ * shows. VFS serving ruled out. Leading hypothesis: VMProtect anti-tamper.
+ * DiskGenius imports only kernel32!GetModuleHandleA and its ILT is
+ * stripped, so IAT hooking is impossible. Instead we place a generic
+ * inline hook directly on user32's dialog APIs (process-wide) and dump
+ * the call stack when one fires. user32 is not loaded at TLS time, so
+ * installation is lazy: triggered from hot Nt detours once user32 appears
+ * in the PEB loader list.
+ * ==================================================================== */
+static int g_dlgHookState = 0;   /* 0=not yet, 1=installed, 2=gave up */
+static int g_dlgCallCount = 0;
+static int g_dlgHookBusy = 0;
+static int g_dlgHookTries = 0;
+static HANDLE g_dlgH = 0;
+static UPTR g_exeSize = 0;
+static UPTR g_orig_MessageBoxW = 0;
+static UPTR g_orig_MessageBoxA = 0;
+static UPTR g_orig_DialogBoxParamW = 0;
+static UPTR g_orig_DialogBoxParamA = 0;
+static UPTR g_orig_DialogBoxIndirectParamW = 0;
+static UPTR g_orig_DialogBoxIndirectParamA = 0;
+static UPTR g_orig_MessageBoxTimeoutW = 0;
+static UPTR g_orig_CreateDialogParamW = 0;
+static UPTR g_orig_CreateDialogParamA = 0;
+static UPTR g_orig_CreateWindowExW = 0;
+static UPTR g_orig_CreateWindowExA = 0;
+
+static int sl(const char *s){ int n = 0; while(s[n]) n++; return n; }
+
+static void dlg_log_open(void){
+    if(g_dlgH) return;
+    wchar_t p[300];
+    wchar_t fn[] = { 'z','b','o','x','_','d','l','g','.','t','x','t',0 };
+    if(!exedir_path(p, 300, fn)) return;
+    g_dlgH = api_CreateFileW(p, GENERIC_WRITE, FILE_SHARE_READ, 0,
+                             CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, 0);
+}
+static void dlg_log_bytes(const char *s, int n){
+    if(g_dlgH && n > 0) api_WriteFile(g_dlgH, s, (DWORD)n, 0, 0);
+}
+static void dlg_log(const char *s){ dlg_log_bytes(s, sl(s)); }
+static void dlg_log_hex(const char *label, UPTR v){
+    char buf[80]; int i, o = 0;
+    dlg_log(label);
+    buf[o++] = '=';
+    for(i = 7; i >= 0; i--){ int d = (int)((v >> (i*4)) & 15); buf[o++] = d < 10 ? ('0'+d) : ('A'+d-10); }
+    buf[o++] = '\n';
+    dlg_log_bytes(buf, o);
+}
+
+/* Log a wide (UTF-16) string as ASCII: printable kept, others as '.'. */
+static void dlg_log_wstr(const char *label, const wchar_t *s, int maxn){
+    dlg_log(label);
+    if(!s){ dlg_log("(null)\n"); return; }
+    char buf[160]; int o = 0, n = 0;
+    while(s[n] && n < maxn && o < 140){
+        unsigned int c = (unsigned int)s[n];
+        buf[o++] = (c >= 32 && c < 127) ? (char)c : '.';
+        n++;
+    }
+    buf[o++] = '\n';
+    dlg_log_bytes(buf, o);
+}
+/* Log a narrow string as ASCII: printable kept, others as '.'. */
+static void dlg_log_nstr(const char *label, const char *s, int maxn){
+    dlg_log(label);
+    if(!s){ dlg_log("(null)\n"); return; }
+    char buf[160]; int o = 0, n = 0;
+    while(s[n] && n < maxn && o < 140){
+        unsigned char c = (unsigned char)s[n];
+        buf[o++] = (c >= 32 && c < 127) ? (char)c : '.';
+        n++;
+    }
+    buf[o++] = '\n';
+    dlg_log_bytes(buf, o);
+}
+
+/* Decode one instruction at p (max bytes available). Returns its length,
+ * or 0 if unsafe/unknown. Conservative whitelist: only instructions that
+ * appear in typical function prologues. Anything else (branches,
+ * RIP-relative, unknown opcodes) returns 0 so the caller refuses to hook. */
+static int decode_one(const unsigned char *p, int max){
+    int i = 0;
+    /* endbr64 (must check before prefixes) */
+    if(max >= 4 && p[0]==0xF3 && p[1]==0x0F && p[2]==0x1E && p[3]==0xFA) return 4;
+    int rex = 0;
+    for(;;){
+        if(i >= max) return 0;
+        unsigned char c = p[i];
+        if(c==0x66||c==0x67||c==0xF0||c==0xF2||c==0xF3){ i++; continue; }
+        if(c>=0x40&&c<=0x4F){ rex=c; i++; continue; }
+        if(c==0x26||c==0x2E||c==0x36||c==0x3E||c==0x64||c==0x65){ i++; continue; }
+        break;
+    }
+    if(i >= max) return 0;
+    unsigned char op = p[i++];
+    switch(op){
+        case 0x90: return i;
+        case 0x50: case 0x51: case 0x52: case 0x53:
+        case 0x54: case 0x55: case 0x56: case 0x57:
+        case 0x58: case 0x59: case 0x5A: case 0x5B:
+        case 0x5C: case 0x5D: case 0x5E: case 0x5F:
+            return i;
+        case 0x6A: return i+1;
+        case 0x68: return i+4;
+        case 0xB8: case 0xB9: case 0xBA: case 0xBB:
+        case 0xBC: case 0xBD: case 0xBE: case 0xBF:
+            return i + ((rex & 0x08) ? 8 : 4);
+        case 0x00: case 0x01: case 0x08: case 0x09:
+        case 0x20: case 0x21: case 0x28: case 0x29:
+        case 0x30: case 0x31: case 0x38: case 0x39:
+        case 0x84: case 0x85: case 0x88: case 0x89:
+        case 0x8A: case 0x8B: case 0x8D:
+        {   /* ModRM/RM instruction */
+            if(i >= max) return 0;
+            unsigned char modrm = p[i++];
+            int mod = (modrm >> 6) & 3;
+            int rm = modrm & 7;
+            if(mod == 0 && rm == 5) return 0;   /* RIP-relative: unsafe */
+            if(mod != 3 && rm == 4) i += 1;                  /* SIB */
+            if(mod == 1) i += 1;                 /* disp8 */
+            else if(mod == 2) i += 4;            /* disp32 */
+            return i;
+        }
+        case 0x80: case 0x83:
+        {   /* group1 imm8 */
+            if(i >= max) return 0;
+            unsigned char modrm = p[i++];
+            int mod = (modrm >> 6) & 3;
+            int rm = modrm & 7;
+            if(mod == 0 && rm == 5) return 0;
+            if(mod != 3 && rm == 4) i += 1;
+            if(mod == 1) i += 1;
+            else if(mod == 2) i += 4;
+            i += 1;
+            return i;
+        }
+        case 0x81:
+        {   /* group1 imm32 */
+            if(i >= max) return 0;
+            unsigned char modrm = p[i++];
+            int mod = (modrm >> 6) & 3;
+            int rm = modrm & 7;
+            if(mod == 0 && rm == 5) return 0;
+            if(mod != 3 && rm == 4) i += 1;
+            if(mod == 1) i += 1;
+            else if(mod == 2) i += 4;
+            i += 4;
+            return i;
+        }
+        default:
+            return 0;
+    }
+}
+
+/* Decode whole instructions until >= 5 bytes. *out_len = stolen size.
+ * Returns 1 on success, 0 if an unsafe/unknown instruction is hit. */
+static int decode_prologue(const unsigned char *p, int max, int *out_len){
+    int stolen = 0;
+    while(stolen < 5){
+        int n = decode_one(p + stolen, max - stolen);
+        if(n <= 0) return 0;
+        stolen += n;
+    }
+    *out_len = stolen;
+    return 1;
+}
+
+
+/* Generic inline hook for a normal (non-syscall-stub) function.
+ * Uses the conservative decoder to find a safe instruction boundary >= 5
+ * bytes. On success *orig = trampoline (stolen bytes + jmp back). Returns
+ * 1 on success, 0 on any failure (refuses to patch). */
+/* Follow E9 / FF25 thunks so we hook the real body, not a jmp stub.
+ * MessageBoxW on modern Windows is often `FF 25 [rip+rel]` into
+ * MessageBoxTimeoutW; decode_prologue refuses FF so the hook would fail. */
+static UPTR follow_thunks(UPTR t){
+    int hops;
+    for(hops = 0; hops < 6 && t; hops++){
+        const unsigned char *p = (const unsigned char*)t;
+        /* E9 rel32 */
+        if(p[0] == 0xE9){
+            t = t + 5 + (UPTR)(long long)(*(int*)(p+1));
+            continue;
+        }
+        /* FF 25 rel32  (jmp [rip+rel]) */
+        if(p[0] == 0xFF && p[1] == 0x25){
+            UPTR slot = t + 6 + (UPTR)(long long)(*(int*)(p+2));
+            t = *(UPTR*)slot;
+            continue;
+        }
+        /* EB rel8 */
+        if(p[0] == 0xEB){
+            t = t + 2 + (UPTR)(signed char)p[1];
+            continue;
+        }
+        break;
+    }
+    return t;
+}
+
+static void dlg_log_bytes16(const char *label, UPTR t){
+    dlg_log(label);
+    if(!t){ dlg_log("(null)\n"); return; }
+    char buf[80]; int o = 0, i;
+    buf[o++] = '=';
+    const unsigned char *p = (const unsigned char*)t;
+    for(i = 0; i < 16; i++){
+        int hi = (p[i] >> 4) & 15, lo = p[i] & 15;
+        buf[o++] = hi < 10 ? ('0'+hi) : ('A'+hi-10);
+        buf[o++] = lo < 10 ? ('0'+lo) : ('A'+lo-10);
+        if(i != 15) buf[o++] = ' ';
+    }
+    buf[o++] = '\n';
+    dlg_log_bytes(buf, o);
+}
+
+static int install_hook_generic(UPTR target, UPTR detour, UPTR *orig){
+    if(!target || !detour || !orig || !api_VirtualProtect) return 0;
+    target = follow_thunks(target);
+    if(!target) return 0;
+    int stolen = 0;
+    if(!decode_prologue((const unsigned char*)target, 64, &stolen)) return 0;
+    int patch_len = stolen < 5 ? 5 : stolen;   /* E9 is 5 bytes */
+    /* trampoline: stolen bytes + jmp back; gate slot at +128 */
+    UPTR tramp = (UPTR)alloc_near(target, 256);
+    if(!tramp) return 0;
+    memcpy((void*)tramp, (void*)target, (unsigned)stolen);
+    /* jmp back to target+stolen (E9 rel32; trampoline is near target) */
+    {
+        UPTR from = tramp + stolen;
+        UPTR to = target + stolen;
+        UPTR rel = to - (from + 5);
+        if(rel >= -0x7FFFFFFF && rel <= 0x7FFFFFFF){
+            unsigned char *t = (unsigned char*)from;
+            t[0] = 0xE9;
+            *(int*)(t+1) = (int)rel;
+        } else {
+            /* far: FF 25 [gate] */
+            unsigned char *t = (unsigned char*)from;
+            UPTR gate = tramp + 128;
+            t[0] = 0xFF; t[1] = 0x25;
+            *(int*)(t+2) = (int)(gate - from - 6);
+            *(UPTR*)gate = to;
+        }
+    }
+    /* patch target: E9 rel32 to detour (+ gate if out of range) */
+    DWORD oldp = 0;
+    api_VirtualProtect((LPVOID)target, (SIZE_T_NT)patch_len, PAGE_EXECUTE_READWRITE, &oldp);
+    {
+        UPTR rel = detour - (target + 5);
+        unsigned char *t = (unsigned char*)target;
+        if(rel >= -0x7FFFFFFF && rel <= 0x7FFFFFFF){
+            t[0] = 0xE9;
+            *(int*)(t+1) = (int)rel;
+        } else {
+            UPTR gate = tramp + 128;
+            t[0] = 0xFF; t[1] = 0x25;
+            *(int*)(t+2) = (int)(gate - target - 6);
+            *(UPTR*)gate = detour;
+        }
+        /* NOP the remaining stolen bytes (patch_len - 5) */
+        for(int k = 5; k < patch_len; k++) t[k] = 0x90;
+    }
+    api_VirtualProtect((LPVOID)target, (SIZE_T_NT)patch_len, oldp ? oldp : PAGE_EXECUTE_READWRITE, &oldp);
+    PFN_FlushInstructionCache pFIC = (PFN_FlushInstructionCache)resolve_from_iat(g_exeBase, "KERNEL32.dll", "FlushInstructionCache");
+    if(pFIC) pFIC((HANDLE)0, (LPCVOID)target, (SIZE_T_NT)patch_len);
+    *orig = tramp;
+    return 1;
+}
+
+/* Dump return addresses that point into the host EXE image (the caller
+ * chain). Our runtime is a separate module, so its addresses are excluded. */
+static int g_inDlgDet = 0;
+
+/* Packed SizeOfImage includes .7zrt (runtime+archive). Skip those. */
+static int dlg_in_host_exe(UPTR v){
+    if(!g_exeBase || !g_exeSize) return 0;
+    if(v < g_exeBase || v >= g_exeBase + g_exeSize) return 0;
+    /* original DiskGenius SizeOfImage is 0x2F02000; .7zrt starts there. */
+    if(v >= g_exeBase + 0x2F02000) return 0;
+    return 1;
+}
+
+static void dump_callstack(const char *api){
+    if(g_dlgCallCount >= 5000) return;   /* cap: prevent log flood / runaway recursion */
+    g_dlgCallCount++;
+    dlg_log_open();
+    if(!g_dlgH) return;
+    dlg_log(api);
+    dlg_log_hex("exe", g_exeBase);
+    dlg_log_hex("size", g_exeSize);
+    UPTR sp;
+#if defined(_WIN64)
+    __asm__ __volatile__("mov %%rsp, %0" : "=r"(sp));
+#else
+    __asm__ __volatile__("mov %%esp, %0" : "=r"(sp));
+#endif
+    int count = 0;
+    for(unsigned off = 0; off < 512 && count < 24; off += (unsigned)sizeof(UPTR)){
+        UPTR v;
+        memcpy(&v, (void*)(sp + off), sizeof(UPTR));
+        if(dlg_in_host_exe(v)){
+            dlg_log_hex("  ret", v);
+            count++;
+        }
+    }
+    dlg_log("----\n");
+}
+
+/* ---- detours ---- */
+static int NTAPI det_MessageBoxW(void *hWnd, const wchar_t *lpText, const wchar_t *lpCaption, unsigned int uType){
+    if(g_inDlgDet)
+        return ((int (NTAPI *)(void*, const wchar_t*, const wchar_t*, unsigned int))g_orig_MessageBoxW)(hWnd, lpText, lpCaption, uType);
+    g_inDlgDet = 1;
+    dump_callstack("MessageBoxW");
+    if(g_dlgCallCount < 5000){
+        dlg_log_wstr("  caption=", lpCaption, 200);
+        dlg_log_wstr("  text=", lpText, 400);
+    }
+    int r = ((int (NTAPI *)(void*, const wchar_t*, const wchar_t*, unsigned int))g_orig_MessageBoxW)(hWnd, lpText, lpCaption, uType);
+    g_inDlgDet = 0;
+    return r;
+}
+static int NTAPI det_MessageBoxA(void *hWnd, const char *lpText, const char *lpCaption, unsigned int uType){
+    if(g_inDlgDet)
+        return ((int (NTAPI *)(void*, const char*, const char*, unsigned int))g_orig_MessageBoxA)(hWnd, lpText, lpCaption, uType);
+    g_inDlgDet = 1;
+    dump_callstack("MessageBoxA");
+    if(g_dlgCallCount < 5000){
+        dlg_log_nstr("  caption=", lpCaption, 200);
+        dlg_log_nstr("  text=", lpText, 400);
+    }
+    int r = ((int (NTAPI *)(void*, const char*, const char*, unsigned int))g_orig_MessageBoxA)(hWnd, lpText, lpCaption, uType);
+    g_inDlgDet = 0;
+    return r;
+}
+static int NTAPI det_DialogBoxParamW(void *hInstance, const wchar_t *lpName, void *hWndParent, void *lpDialogFunc, long dwInitParam){
+    dump_callstack("DialogBoxParamW");
+    return ((int (NTAPI *)(void*, const wchar_t*, void*, void*, long))g_orig_DialogBoxParamW)(hInstance, lpName, hWndParent, lpDialogFunc, dwInitParam);
+}
+static int NTAPI det_DialogBoxParamA(void *hInstance, const char *lpName, void *hWndParent, void *lpDialogFunc, long dwInitParam){
+    dump_callstack("DialogBoxParamA");
+    return ((int (NTAPI *)(void*, const char*, void*, void*, long))g_orig_DialogBoxParamA)(hInstance, lpName, hWndParent, lpDialogFunc, dwInitParam);
+}
+static int NTAPI det_DialogBoxIndirectParamW(void *hInstance, const void *lpTemplate, void *hWndParent, void *lpDialogFunc, long dwInitParam){
+    dump_callstack("DialogBoxIndirectParamW");
+    return ((int (NTAPI *)(void*, const void*, void*, void*, long))g_orig_DialogBoxIndirectParamW)(hInstance, lpTemplate, hWndParent, lpDialogFunc, dwInitParam);
+}
+static int NTAPI det_DialogBoxIndirectParamA(void *hInstance, const void *lpTemplate, void *hWndParent, void *lpDialogFunc, long dwInitParam){
+    dump_callstack("DialogBoxIndirectParamA");
+    return ((int (NTAPI *)(void*, const void*, void*, void*, long))g_orig_DialogBoxIndirectParamA)(hInstance, lpTemplate, hWndParent, lpDialogFunc, dwInitParam);
+}
+
+static int dlg_is_dialog_class_w(const wchar_t *cls, const wchar_t *title){
+    if(cls){
+        UPTR atom = (UPTR)cls;
+        if(atom < 0x10000){
+            if(atom == 32770) return 1;          /* #32770 */
+        } else {
+            /* compare ASCII of class */
+            int i; for(i=0; cls[i] && i<32; i++){
+                unsigned c = (unsigned)cls[i];
+                if(c=='#' || (c>='0'&&c<='9')) return 1;
+            }
+        }
+    }
+    if(title){
+        /* "Prompt" */
+        const wchar_t *t = title;
+        if(t[0]=='P' && t[1]=='r' && t[2]=='o' && t[3]=='m' && t[4]=='p' && t[5]=='t') return 1;
+    }
+    return 0;
+}
+
+static int dlg_caption_is_prompt(const wchar_t *cap){
+    if(!cap) return 0;
+    return cap[0]=='P' && cap[1]=='r' && cap[2]=='o' && cap[3]=='m' && cap[4]=='p' && cap[5]=='t' && cap[6]==0;
+}
+
+static int NTAPI det_MessageBoxTimeoutW(void *hWnd, const wchar_t *lpText, const wchar_t *lpCaption, unsigned int uType, unsigned int wLang, unsigned int dwTimeout){
+    (void)hWnd; (void)uType; (void)wLang; (void)dwTimeout;
+    if(g_inDlgDet){
+        /* already inside our detour: never re-enter orig trampoline */
+        return 1; /* IDOK */
+    }
+    g_inDlgDet = 1;
+    dump_callstack("MessageBoxTimeoutW");
+    if(g_dlgCallCount < 5000){
+        dlg_log_wstr("  caption=", lpCaption, 200);
+        dlg_log_wstr("  text=", lpText, 400);
+    }
+    if(dlg_caption_is_prompt(lpCaption)){
+        dlg_log("  SWALLOW Prompt (IDOK)\n");
+        g_inDlgDet = 0;
+        return 1; /* IDOK — do not call orig (trampoline AV) */
+    }
+    /* other boxes: still skip orig while trampoline is unsafe */
+    dlg_log("  SWALLOW other (IDOK, orig trampoline unsafe)\n");
+    g_inDlgDet = 0;
+    return 1;
+}
+static void * NTAPI det_CreateDialogParamW(void *hInstance, const wchar_t *lpName, void *hWndParent, void *lpDialogFunc, long dwInitParam){
+    dump_callstack("CreateDialogParamW");
+    return ((void * (NTAPI *)(void*, const wchar_t*, void*, void*, long))g_orig_CreateDialogParamW)(hInstance, lpName, hWndParent, lpDialogFunc, dwInitParam);
+}
+static void * NTAPI det_CreateDialogParamA(void *hInstance, const char *lpName, void *hWndParent, void *lpDialogFunc, long dwInitParam){
+    dump_callstack("CreateDialogParamA");
+    return ((void * (NTAPI *)(void*, const char*, void*, void*, long))g_orig_CreateDialogParamA)(hInstance, lpName, hWndParent, lpDialogFunc, dwInitParam);
+}
+static void * NTAPI det_CreateWindowExW(unsigned int dwExStyle, const wchar_t *lpClassName, const wchar_t *lpWindowName, unsigned int dwStyle,
+        int X, int Y, int nWidth, int nHeight, void *hWndParent, void *hMenu, void *hInstance, void *lpParam){
+    if(dlg_is_dialog_class_w(lpClassName, lpWindowName) && g_dlgCallCount < 5000){
+        dump_callstack("CreateWindowExW");
+        dlg_log_hex("  classAtomOrPtr", (UPTR)lpClassName);
+        dlg_log_wstr("  class=", (UPTR)lpClassName < 0x10000 ? 0 : lpClassName, 64);
+        dlg_log_wstr("  title=", lpWindowName, 200);
+    }
+    return ((void * (NTAPI *)(unsigned int, const wchar_t*, const wchar_t*, unsigned int, int, int, int, int, void*, void*, void*, void*))g_orig_CreateWindowExW)(
+        dwExStyle, lpClassName, lpWindowName, dwStyle, X, Y, nWidth, nHeight, hWndParent, hMenu, hInstance, lpParam);
+}
+static void * NTAPI det_CreateWindowExA(unsigned int dwExStyle, const char *lpClassName, const char *lpWindowName, unsigned int dwStyle,
+        int X, int Y, int nWidth, int nHeight, void *hWndParent, void *hMenu, void *hInstance, void *lpParam){
+    int hit = 0;
+    if(lpClassName){
+        UPTR atom = (UPTR)lpClassName;
+        if(atom == 32770) hit = 1;
+        else if(atom >= 0x10000 && lpClassName[0]=='#') hit = 1;
+    }
+    if(lpWindowName && lpWindowName[0]=='P' && lpWindowName[1]=='r') hit = 1;
+    if(hit && g_dlgCallCount < 5000){
+        dump_callstack("CreateWindowExA");
+        dlg_log_nstr("  class=", (UPTR)lpClassName < 0x10000 ? 0 : lpClassName, 64);
+        dlg_log_nstr("  title=", lpWindowName, 200);
+    }
+    return ((void * (NTAPI *)(unsigned int, const char*, const char*, unsigned int, int, int, int, int, void*, void*, void*, void*))g_orig_CreateWindowExA)(
+        dwExStyle, lpClassName, lpWindowName, dwStyle, X, Y, nWidth, nHeight, hWndParent, hMenu, hInstance, lpParam);
+}
+
+/* Find the module that exports MessageBoxW (= user32) by walking the PEB
+ * loader list. Mirrors ntdll_base() but matches on export instead of name. */
+static UPTR user32_base(void){
+    UPTR peb;
+#if defined(_WIN64)
+    __asm__ __volatile__("mov %%gs:0x60, %0" : "=r"(peb));
+#else
+    __asm__ __volatile__("mov %%fs:0x30, %0" : "=r"(peb));
+#endif
+    if(!peb) return 0;
+#if defined(_WIN64)
+    UPTR ldr = *(UPTR*)(peb + 0x18);
+    if(!ldr) return 0;
+    UPTR head = ldr + 0x10;
+    UPTR entry = *(UPTR*)head;
+    int guard = 0;
+    while(entry && entry != head && guard < 64){
+        UPTR b = *(UPTR*)(entry + 0x30);
+        if(b && export_addr(b, "MessageBoxW")) return b;
+        entry = *(UPTR*)entry;
+        guard++;
+    }
+#else
+    UPTR ldr = *(UPTR*)(peb + 0x0C);
+    if(!ldr) return 0;
+    UPTR head = ldr + 0x0C;
+    UPTR entry = *(UPTR*)head;
+    int guard = 0;
+    while(entry && entry != head && guard < 64){
+        UPTR b = *(UPTR*)(entry + 0x18);
+        if(b && export_addr(b, "MessageBoxW")) return b;
+        entry = *(UPTR*)entry;
+        guard++;
+    }
+#endif
+    return 0;
+}
+
+/* Compute the host EXE image size (SizeOfImage) once. */
+static void compute_exe_size(void){
+    if(g_exeSize || !g_exeBase) return;
+    unsigned char *dos = (unsigned char*)g_exeBase;
+    if(dos[0] != 'M' || dos[1] != 'Z') return;
+    UPTR peOff = g_exeBase + *(unsigned int*)(dos + 0x3C);
+    if(peOff + 56 > g_exeBase + 0x1000) return;
+    /* optional header: SizeOfImage at opt+56 (both PE32 and PE32+).
+     * SizeOfImage is a 4-byte field; read it as u32 (not UPTR) so the
+     * adjacent SizeOfHeaders does not leak into the high dword. */
+    g_exeSize = *(unsigned int*)(peOff + 4 + 20 + 56);
+}
+
+/* Try to install the dialog hooks. Called lazily from hot Nt detours.
+ * Returns 1 if installed (or already), 0 to retry later. */
+static int try_install_dialog_hooks(void){
+    if(g_dlgHookState == 1) return 1;
+    if(g_dlgHookState == 2) return 0;
+    if(g_dlgHookBusy) return 0;
+    g_dlgHookBusy = 1;
+    int result = 0;
+    UPTR u32 = user32_base();
+    if(u32){
+        compute_exe_size();
+        dlg_log_open();
+        dlg_log("=== dialog hook install ===\n");
+        dlg_log_hex("user32", u32);
+        dlg_log_hex("exeBase", g_exeBase);
+        dlg_log_hex("exeSize", g_exeSize);
+        UPTR t, t0;
+        int n = 0;
+#define TRYHOOK(name, det, orig) do { \
+            t0 = export_addr(u32, name); \
+            dlg_log(name); dlg_log("\n"); \
+            dlg_log_hex("  export", t0); \
+            if(!t0){ dlg_log("  FAIL export\n"); break; } \
+            dlg_log_bytes16("  bytes", t0); \
+            t = follow_thunks(t0); \
+            if(t != t0){ dlg_log_hex("  followed", t); dlg_log_bytes16("  fbytes", t); } \
+            if(install_hook_generic(t0, (UPTR)(det), (orig))){ dlg_log("  hooked\n"); n++; } \
+            else dlg_log("  FAIL install\n"); \
+        } while(0)
+        TRYHOOK("MessageBoxTimeoutW", det_MessageBoxTimeoutW, &g_orig_MessageBoxTimeoutW);
+#undef TRYHOOK
+        dlg_log_hex("hooked_count", (UPTR)n);
+        if(n > 0){ g_dlgHookState = 1; result = 1; }
+        else { g_dlgHookState = 2; }   /* user32 found but all hooks failed: give up */
+    } else {
+        g_dlgHookTries++;
+        if(g_dlgHookTries > 100000) g_dlgHookState = 2;
+    }
+    g_dlgHookBusy = 0;
+    return result;
+}
+
+#endif /* ZBOX_DEBUG */
 
 /* Reference the wide path inside OBJECT_ATTRIBUTES (no copy), stripping the
  * "\??\" prefix. Returns pointer+length into the caller's buffer. Stack-free:
@@ -1237,23 +1903,62 @@ static void diag_hex(const char *tag, unsigned long v){
     b[n++]='\n';
     diag_str(b, n);
 }
+static void diag_hex64(const char *tag, unsigned long long v){
+    char b[32]; int n=0; const char *hex="0123456789ABCDEF";
+    while(tag[n]) { b[n]=tag[n]; n++; }
+    b[n++]='=';
+    for(int i=15;i>=0;i--){ b[n++]=hex[(v>>(i*4))&0xF]; }
+    b[n++]='\n';
+    diag_str(b, n);
+}
+
+/* Log an API tag + ASCII-converted path + VFS index (idx<0 = miss/passthrough).
+ * Runtime-gated by g_diagH (0 in release builds). */
+static void diag_path(const char *api, const wchar_t *path, DWORD plen, long idx){
+    if(!g_diagH || g_diagH == INVALID_HANDLE_VALUE || !api_WriteFile) return;
+    char b[320]; int n=0;
+    const char *a=api; while(*a && n<20) b[n++]=*a++;
+    b[n++]=' ';
+    if(path){
+        DWORD lim = plen < 250 ? plen : 250;
+        for(DWORD i=0;i<lim && n<295;i++){
+            unsigned int c=(unsigned int)path[i];
+            b[n++] = (c<128) ? (char)c : '?';
+        }
+    }
+    b[n++]=' '; b[n++]='#';
+    unsigned long v=(unsigned long)idx;
+    b[n++]='0'; b[n++]='x';
+    char tmp[16]; int tn=0;
+    if(v==0) tmp[tn++]='0';
+    while(v){ int d=(int)(v&15); tmp[tn++]= d<10?('0'+d):('A'+d-10); v>>=4; }
+    while(tn && n<315) b[n++]=tmp[--tn];
+    b[n++]='\n';
+    diag_str(b, n);
+}
 
 /* Stack-pointer probe: address of a local == current approximate stack top. */
 static void diag_sp(const char *tag){
     volatile char sp_probe;
-    diag_hex(tag, (unsigned long)(unsigned int)(size_t)&sp_probe);
+    diag_hex64(tag, (unsigned long long)&sp_probe);
 }
 
-/* Read real ESP + TEB StackBase/StackLimit (fs:[4]/fs:[8]) to resolve which
- * stack the TLS callback actually runs on. */
+/* Report the current stack pointer (approximate stack top) to help resolve
+ * which stack the TLS callback actually runs on.
+ * NOTE: we deliberately do NOT read the TEB StackBase/StackLimit via raw
+ * fs:[4]/fs:[8] loads. On real Windows the TLS callback can run in a context
+ * where those raw TEB reads fault (AV 0xC0000005 at the fs:[4] load) -- wine
+ * tolerates them, real Windows does not. Reading ESP (a register, not memory)
+ * is always safe. The TEB probe was only needed for the (now-resolved) stack
+ * overflow investigation, so it has been removed. */
 static void diag_esp(const char *tag){
-    unsigned long esp=0, sb=0, sl=0;
+#ifdef ZBOX_DEBUG
+    unsigned long esp=0;
     __asm__ volatile ("mov %%esp, %0" : "=r"(esp));
-    __asm__ volatile ("mov %%fs:4, %0" : "=r"(sb));
-    __asm__ volatile ("mov %%fs:8, %0" : "=r"(sl));
     diag_hex(tag, esp);
-    diag_hex("SB", sb);
-    diag_hex("SL", sl);
+#else
+    (void)tag;
+#endif
 }
 
 /* 1=.mpg  2=.mpeg  3=basename contains mvop. Log even on write-only opens. */
@@ -1289,12 +1994,18 @@ static NTSTATUS NTAPI hook_NtCreateFile(PHANDLE_NT out, ULONG_NT access, OBJATTR
         IOSTAT_NT *iosb, long long *allocSize, ULONG_NT attrs, ULONG_NT share,
         ULONG_NT disp, ULONG_NT opts, PVOID_NT ea, ULONG_NT eaLen){
     diag_str("C", 1);   /* DIAG: hook_NtCreateFile entered */
+#ifdef ZBOX_DEBUG
+    try_install_dialog_hooks();   /* lazy: install user32 dialog hooks once user32 loads */
+#endif
     if(!nt_enter(0)) return STATUS_ACCESS_DENIED;
     const wchar_t *path; DWORD plen;
     NTSTATUS rc;
     if(nt_path_ref(oa, &path, &plen)){
         int idx = find_file_n(path, plen);
         nt_log_mpg('C', path, plen, access, idx);
+#ifdef ZBOX_DEBUG
+        diag_path("CF", path, plen, idx);
+#endif
         if(g_sfxN < 12){
             unsigned long sfx = 0;
             DWORD k = plen > 4 ? 4 : plen;
@@ -1326,6 +2037,9 @@ static NTSTATUS NTAPI hook_NtOpenFile(PHANDLE_NT out, ULONG_NT access, OBJATTR_N
     if(nt_path_ref(oa, &path, &plen)){
         int idx = find_file_n(path, plen);
         nt_log_mpg('O', path, plen, access, idx);
+#ifdef ZBOX_DEBUG
+        diag_path("OF", path, plen, idx);
+#endif
         if(!nt_is_write(access) && idx >= 0){
             HANDLE h = nt_fake_open(idx);
             if(h){
@@ -1528,11 +2242,17 @@ static NTSTATUS NTAPI hook_NtSetInformationFile(HANDLE h, IOSTAT_NT *iosb, PVOID
 
 static NTSTATUS NTAPI hook_NtQueryAttributesFile(OBJATTR_NT *oa, FILEBASIC_NT *info){
     diag_str("Q", 1);   /* DIAG: hook_NtQueryAttributesFile entered */
+#ifdef ZBOX_DEBUG
+    try_install_dialog_hooks();   /* lazy: install user32 dialog hooks once user32 loads */
+#endif
     if(!nt_enter(6)) return STATUS_ACCESS_DENIED;
     const wchar_t *path; DWORD plen;
     if(nt_path_ref(oa, &path, &plen)){
         int idx = find_file_n(path, plen);
         nt_log_mpg('Q', path, plen, 0, idx);
+#ifdef ZBOX_DEBUG
+        diag_path("QA", path, plen, idx);
+#endif
         if(idx >= 0){
             if(info){
                 info->CreationTime=info->LastAccessTime=info->LastWriteTime=info->ChangeTime=0;
@@ -1552,6 +2272,9 @@ static NTSTATUS NTAPI hook_NtQueryFullAttributesFile(OBJATTR_NT *oa, FILENETOPEN
     if(nt_path_ref(oa, &path, &plen)){
         int idx = find_file_n(path, plen);
         nt_log_mpg('F', path, plen, 0, idx);
+#ifdef ZBOX_DEBUG
+        diag_path("QF", path, plen, idx);
+#endif
         if(idx >= 0){
             ARCENT *f = &g_files[idx];
             if(info){
@@ -1564,6 +2287,25 @@ static NTSTATUS NTAPI hook_NtQueryFullAttributesFile(OBJATTR_NT *oa, FILENETOPEN
     }
     { NTSTATUS rc = ((PFN_NtQueryFullAttributesFile)real_NtQueryFullAttributesFile)(oa, info);
       nt_leave(); return rc; }
+}
+
+/* DIAG-ONLY: log directory-enumeration patterns (wildcard FindFirstFile/ExW and
+ * handle-based enumeration all end up here). Pure pass-through: no VFS serving.
+ * Installed only in ZBOX_DEBUG builds (see hooks[] table). */
+static NTSTATUS NTAPI hook_NtQueryDirectoryFile(HANDLE h, HANDLE ev, PVOID_NT apc, PVOID_NT apcCtx,
+        IOSTAT_NT *iosb, PVOID_NT info, ULONG_NT len, ULONG_NT fclass, UCHAR_NT single, UNISTR_NT *fname, UCHAR_NT restart){
+    if(!nt_enter(11)) return STATUS_ACCESS_DENIED;
+#ifdef ZBOX_DEBUG
+    diag_hex("NQh", (unsigned long)(unsigned int)(UPTR)h);
+    if(fname && fname->Buffer){
+        DWORD n = (DWORD)(fname->Length / 2);
+        diag_path(single ? "NQ1" : "NQ0", (const wchar_t*)fname->Buffer, n, (long)restart);
+    } else {
+        diag_str("NQn\n", 4);
+    }
+#endif
+    NTSTATUS rc = ((PFN_NtQueryDirectoryFile)real_NtQueryDirectoryFile)(h, ev, apc, apcCtx, iosb, info, len, fclass, single, fname, restart);
+    nt_leave(); return rc;
 }
 
 /* Spill an archive entry to a real temp file so the PE loader can SEC_IMAGE
@@ -1868,6 +2610,9 @@ static void install_nt_hooks(void){
         { "NtCreateSection",           &real_NtCreateSection,           (UPTR)hook_NtCreateSection },
         { "NtFlushBuffersFile",        &real_NtFlushBuffersFile,        (UPTR)hook_NtFlushBuffersFile },
         { "NtQueryVolumeInformationFile", &real_NtQueryVolumeInformationFile, (UPTR)hook_NtQueryVolumeInformationFile },
+#ifdef ZBOX_DEBUG
+        { "NtQueryDirectoryFile", &real_NtQueryDirectoryFile, (UPTR)hook_NtQueryDirectoryFile },
+#endif
     };
     int n = (int)(sizeof(hooks)/sizeof(hooks[0]));
     for(int i=0; i<n; i++){
@@ -2163,10 +2908,18 @@ EXPORTED DWORD NTAPI zbox_tls_cb(void *hDllHandle, DWORD reason, void *reserved)
     hook_slot(iat_slot(exeBase, "KERNEL32.dll", "GetFileType"),         (UPTR)hook_GetFileType,         (UPTR*)&api_GetFileType);
     write_prog(45);  /* about to install Nt hooks */
 #ifdef ZBOX_DEBUG
-    /* Open the diag handle BEFORE the Nt hooks go in (CreateFileW is safe now). */
+    /* Open the diag handle BEFORE the Nt hooks go in (CreateFileW is safe now).
+     * Absolute path (exeDir\zbox_nten.txt) so it lands next to the container
+     * EXE regardless of the process CWD (scheduled tasks may start in System32). */
     {
-        wchar_t dpath[] = { 'z','b','o','x','_','n','t','e','n','.','t','x','t',0 };
-        g_diagH = api_CreateFileW(dpath, GENERIC_WRITE, 0, 0, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, 0);
+        wchar_t fn[] = { 'z','b','o','x','_','n','t','e','n','.','t','x','t',0 };
+        wchar_t dpath[560];
+        if(exedir_path(dpath, 560, fn))
+            g_diagH = api_CreateFileW(dpath, GENERIC_WRITE, 0, 0, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, 0);
+        if(!g_diagH || g_diagH == INVALID_HANDLE_VALUE){
+            /* fallback: relative path (process CWD) */
+            g_diagH = api_CreateFileW(fn, GENERIC_WRITE, 0, 0, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, 0);
+        }
     }
 #endif
     install_nt_hooks();   /* Nt-layer inline hooks: full memory serving (EVB parity) */

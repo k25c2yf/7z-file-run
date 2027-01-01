@@ -16,6 +16,11 @@
 - **Icon：** packer 會將主 EXE 嘅 `RT_ICON`／`RT_GROUP_ICON` 同 manifest 注入 container 自己嘅 `.rsrc`，Explorer 會喺 container EXE 上面顯示程式 icon。
 - **位元數：** x86 同 x64 都支援（hook DLL 必須同被打包程式嘅位元數一致；loader 會將對應嘅 hook DLL 嵌入做 `RT_RCDATA`）。
 
+## 已知限制
+
+- **保護殼／完整性檢查主程式**（VMProtect、Themida 等同類）**不支援**。封包會改 PE（加 section、TLS callback），保護殼當篡改然後退出——Enigma Virtual Box 都會中招。已確認例子：DiskGenius 6.x。
+- ONRAM-adv 仍屬實驗性；唔係特別需要 in-process model 就用 disk／ONRAM。
+
 ## 用法
 
 ```

@@ -34,10 +34,10 @@ build_one() {
 
 MODE="${1:-all}"
 case "$MODE" in
-  x86|32) build_one 32 rt2_release.dll "$CC32" _DllMain@12 0x10000000 ;;
+  x86|32) build_one 32 rt2_release.dll "$CC32" DllMain@12 0x10000000 ;;
   x64|64) build_one 64 rt2_release64.dll "$CC64" DllMain 0x180000000 ;;
   all|*)
-    build_one 32 rt2_release.dll "$CC32" _DllMain@12 0x10000000
+    build_one 32 rt2_release.dll "$CC32" DllMain@12 0x10000000
     build_one 64 rt2_release64.dll "$CC64" DllMain 0x180000000
     ;;
 esac
