@@ -20,9 +20,15 @@ EXE** with a high-compression 7z payload appended to the PE file.
     `once` (default) extracts only when the data dir is missing; `always`
     re-extracts every run; `hash` skips per-file when size and CRC32 match.
 - **ONRAM-adv prototype** (`onramadv/`, experimental): an EVB-style
-  single-container in-process model — the runtime is injected as a TLS
+  single-container in-process model (PE32 and PE32+) — the runtime is injected as a TLS
   callback that serves the payload from memory before the original entry
-  point runs (no extraction, no child process). See `onramadv/`.
+  point runs (no extraction, no child process). Static imports of DLLs that
+  are inside the archive are deferred until after the runtime hooks are up,
+  then loaded from a temp spill (EVB-style), so 64-bit apps like Firefox can
+  ship `mozglue.dll` inside the container. Containers are
+  self-describing: each one embeds a marker pointing at this repository
+  and a copy of the Python unpacker, which `unpack` / `7zboxgui unpack`
+  extracts alongside the payload. See `onramadv/`.
 - **VFS hook** (Windows): a MinHook-based DLL injected into the packed
   program redirects file opens to the in-memory payload, so the app reads
   its data files without them ever touching the disk.
@@ -82,6 +88,15 @@ build*.sh/.bat     build scripts (Linux dev box / Windows host)
 tests/             small test programs (DLL dependency, config persistence)
 SPEC.md            design specification
 ```
+
+## Known limitations
+
+- **Protected / packed main EXEs** (VMProtect, Themida, and similar integrity
+  checkers) are **not supported**. Packing changes the PE (extra section, TLS
+  callback). Those protectors treat that as tampering and abort — Enigma
+  Virtual Box hits the same wall. DiskGenius 6.x is one confirmed example.
+- ONRAM-adv is experimental. Prefer disk / ONRAM mode for production packs
+  unless you specifically need the in-process model.
 
 ## Dependencies
 

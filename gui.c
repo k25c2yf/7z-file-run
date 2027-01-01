@@ -128,7 +128,7 @@ static const wchar_t *g_str[3][S_COUNT] = {
         L"Clear all",
         L"Remove all %d file(s) from the list?",
         L"ONRAMADV (in-process, no loader)",
-        L"ONRAMADV requires a 32-bit main EXE.\nThe selected file is 64-bit.",
+        L"ONRAMADV runtime is missing from this build\n(cannot extract embedded rt2).\nRebuild the GUI with rt2_release.dll / rt2_release64.dll.",
     },
     { /* Traditional Chinese */
         L"7zBox - 將檔案封包成單一 EXE",
@@ -162,7 +162,7 @@ static const wchar_t *g_str[3][S_COUNT] = {
         L"全部清除",
         L"確定要清除全部 %d 個檔案？",
         L"ONRAMADV（進程內、不用 loader）",
-        L"ONRAMADV 需要 32-bit 主程序。\n所選檔案係 64-bit。",
+        L"此建置缺少 ONRAMADV runtime\n（無法抽出內嵌 rt2）。\n請用含 rt2_release.dll / rt2_release64.dll 的方式重新編譯 GUI。",
     },
     { /* Simplified Chinese */
         L"7zBox - 将文件封包成单一 EXE",
@@ -196,7 +196,7 @@ static const wchar_t *g_str[3][S_COUNT] = {
         L"全部清除",
         L"确定要清除全部 %d 个文件？",
         L"ONRAMADV（进程内、不用 loader）",
-        L"ONRAMADV 需要 32-bit 主程序。\n所选文件是 64-bit。",
+        L"此构建缺少 ONRAMADV runtime\n（无法抽出内嵌 rt2）。\n请用含 rt2_release.dll / rt2_release64.dll 的方式重新编译 GUI。",
     },
 };
 
@@ -206,6 +206,7 @@ static const wchar_t *g_str[3][S_COUNT] = {
 static HFONT g_font = NULL;
 static HINSTANCE g_hinst = NULL;
 static HWND g_hMain = NULL;
+static void restore_main_window(void);
 static int g_busy = 0;
 static char g_logpath[512];   /* set by run_async, read by WM_RUN_DONE */
 
@@ -279,6 +280,12 @@ typedef struct {
     char logpath[512];
 } RunJob;
 
+static void log_write_a(HANDLE h, const char *s) {
+    if (h == INVALID_HANDLE_VALUE || !s) return;
+    DWORD w = 0;
+    WriteFile(h, s, (DWORD)strlen(s), &w, NULL);
+}
+
 static DWORD WINAPI run_thread(LPVOID pv) {
     RunJob *job = (RunJob *)pv;
     DWORD rc = 1;
@@ -288,19 +295,33 @@ static DWORD WINAPI run_thread(LPVOID pv) {
      * does not work when the GUI is launched without a console (Task
      * Scheduler / Explorer): the CRT std fds are invalid at startup and
      * _dup2 into them silently loses all output. A child process instead
-     * gets valid std handles from STARTUPINFO, so its printf/fprintf work. */
+     * gets valid std handles from STARTUPINFO, so its printf/fprintf work.
+     *
+     * The GUI itself is linked with -mwindows, so the CHILD must re-bind
+     * CRT stdout/stderr to those handles (see gui_cli_bind_stdio). The log
+     * handle must also be inheritable or CreateProcess rejects it. */
     wchar_t self[MAX_PATH];
     GetModuleFileNameW(NULL, self, MAX_PATH);
 
     wchar_t logp[MAX_PATH];
     a2w(logp, MAX_PATH, job->logpath);
-    HANDLE hLog = CreateFileW(logp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
-                              FILE_ATTRIBUTE_NORMAL, NULL);
+    SECURITY_ATTRIBUTES sa;
+    memset(&sa, 0, sizeof sa);
+    sa.nLength = sizeof sa;
+    sa.bInheritHandle = TRUE;
+    HANDLE hLog = CreateFileW(logp, GENERIC_WRITE, FILE_SHARE_READ, &sa,
+                              CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hLog != INVALID_HANDLE_VALUE)
+        SetHandleInformation(hLog, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
 
     /* Command line: "self" argv[0] argv[1] ... (quote args containing spaces) */
     size_t cap = 16384;
     wchar_t *cl = (wchar_t *)malloc(cap * sizeof(wchar_t));
-    if (cl && hLog != INVALID_HANDLE_VALUE) {
+    if (!cl) {
+        log_write_a(hLog, "7zBox GUI: out of memory building packer command line\r\n");
+    } else if (hLog == INVALID_HANDLE_VALUE) {
+        rc = 1;
+    } else {
         int n = swprintf(cl, cap, L"\"%s\"", self);
         for (int i = 0; i < job->argc && n < (int)cap - 2 * MAX_PATH; i++) {
             wchar_t wbuf[MAX_PATH * 2];
@@ -310,14 +331,32 @@ static DWORD WINAPI run_thread(LPVOID pv) {
             else
                 n += swprintf(cl + n, cap - (size_t)n, L" %s", wbuf);
         }
+        /* Parent breadcrumb so the log is never empty even if the child
+         * (-mwindows) fails to bind CRT stdio and writes nothing. */
+        log_write_a(hLog, "=== 7zBox GUI packer child ===\r\n");
+        {
+            char cmd_a[8192];
+            int na = WideCharToMultiByte(CP_UTF8, 0, cl, -1, cmd_a,
+                                         (int)sizeof cmd_a - 3, NULL, NULL);
+            if (na > 1) {
+                if (na >= (int)sizeof cmd_a - 2) na = (int)sizeof cmd_a - 2;
+                cmd_a[na - 1] = '\r'; cmd_a[na] = '\n'; cmd_a[na + 1] = 0;
+                log_write_a(hLog, "cmdline: ");
+                log_write_a(hLog, cmd_a);
+            } else {
+                log_write_a(hLog, "cmdline: (failed to convert)\r\n");
+            }
+        }
         STARTUPINFOW si;
         memset(&si, 0, sizeof si);
         si.cb = sizeof si;
         si.dwFlags = STARTF_USESTDHANDLES;
-        si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+        /* Don't pass a non-inheritable console stdin into the child. */
+        si.hStdInput = INVALID_HANDLE_VALUE;
         si.hStdOutput = hLog;
         si.hStdError = hLog;
         PROCESS_INFORMATION pi;
+        memset(&pi, 0, sizeof pi);
         if (CreateProcessW(self, cl, NULL, NULL, TRUE, CREATE_NO_WINDOW,
                            NULL, NULL, &si, &pi)) {
             WaitForSingleObject(pi.hProcess, INFINITE);
@@ -325,14 +364,31 @@ static DWORD WINAPI run_thread(LPVOID pv) {
             CloseHandle(pi.hThread);
             CloseHandle(pi.hProcess);
         } else {
-            const char *emsg = "CreateProcess failed (cannot start packer child)\r\n";
-            DWORD w = 0;
-            WriteFile(hLog, emsg, (DWORD)strlen(emsg), &w, NULL);
+            char emsg[128];
+            snprintf(emsg, sizeof emsg,
+                     "CreateProcess failed (GetLastError=%lu)\r\n",
+                     (unsigned long)GetLastError());
+            log_write_a(hLog, emsg);
             rc = 1;
+        }
+        {
+            char emsg[64];
+            snprintf(emsg, sizeof emsg, "child exit code: %lu\r\n",
+                     (unsigned long)rc);
+            log_write_a(hLog, emsg);
         }
     }
     if (cl) free(cl);
-    if (hLog != INVALID_HANDLE_VALUE) CloseHandle(hLog);
+    if (hLog != INVALID_HANDLE_VALUE) {
+        FlushFileBuffers(hLog);
+        CloseHandle(hLog);
+    } else {
+        FILE *fp = fopen(job->logpath, "wb");
+        if (fp) {
+            fputs("7zBox GUI: cannot create log file for packer output\r\n", fp);
+            fclose(fp);
+        }
+    }
 
     PostMessageW(g_hMain, WM_RUN_DONE, (WPARAM)(intptr_t)rc, 0);
     return rc;
@@ -516,7 +572,11 @@ static void add_files_dialog(void) {
     ofn.lpstrFile = buf;
     ofn.nMaxFile = (DWORD)(sizeof buf / sizeof buf[0]);
     ofn.Flags = OFN_ALLOWMULTISELECT | OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
-    if (!GetOpenFileNameW(&ofn)) return;
+    if (!GetOpenFileNameW(&ofn)) {
+        restore_main_window();
+        return;
+    }
+    restore_main_window();
     wchar_t *p = buf;
     DWORD fa = GetFileAttributesW(p);
     if (fa != INVALID_FILE_ATTRIBUTES && (fa & FILE_ATTRIBUTE_DIRECTORY)) {
@@ -543,7 +603,10 @@ static void add_folder_dialog(void) {
     bi.lpszTitle = S(S_MI_ADDFOLDER);
     bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
     LPITEMIDLIST pidl = SHBrowseForFolderW(&bi);
-    if (!pidl) return;
+    if (!pidl) {
+        restore_main_window();
+        return;
+    }
     wchar_t path[MAX_PATH * 2];
     if (SHGetPathFromIDListW(pidl, path)) {
         const wchar_t *b = wcsrchr(path, L'\\');
@@ -551,6 +614,7 @@ static void add_folder_dialog(void) {
         tree_add_entry(b, path);
     }
     CoTaskMemFree(pidl);
+    restore_main_window();
 }
 
 static int prompt_run(const wchar_t *title, const wchar_t *label,
@@ -565,6 +629,8 @@ static void btn_add(void) {
     SetForegroundWindow(g_hMain);
     int cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, g_hMain, NULL);
     DestroyMenu(m);
+    if (cmd != IDM_ADDFILE && cmd != IDM_ADDFOLDER)
+        restore_main_window();
     if (cmd == IDM_ADDFILE) add_files_dialog();
     else if (cmd == IDM_ADDFOLDER) add_folder_dialog();
 }
@@ -616,6 +682,22 @@ static void btn_clear_all(void) {
 
 /* ---- generic modal runner + prompt dialog ---- */
 
+
+/* Re-enable the main window and bring it back to the foreground.
+ * Custom modal dialogs disable the owner, then destroy themselves while the
+ * owner is still disabled. Windows then activates whatever is behind, so the
+ * main window drops to the background. Re-enable the owner before the dialog
+ * is destroyed, and activate it again after the modal loop. */
+static void restore_main_window(void) {
+    if (!g_hMain) return;
+    EnableWindow(g_hMain, TRUE);
+    if (IsIconic(g_hMain)) ShowWindow(g_hMain, SW_RESTORE);
+    SetWindowPos(g_hMain, HWND_TOP, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+    SetForegroundWindow(g_hMain);
+    SetActiveWindow(g_hMain);
+}
+
 static int g_modal_done = 0;
 static int g_prompt_ok = 0;
 static wchar_t g_prompt_init[260];
@@ -630,12 +712,14 @@ static LRESULT CALLBACK PromptProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             wcscpy(init_buf, g_prompt_init);
             g_prompt_ok = 1;
             g_modal_done = 1;
+            restore_main_window();
             DestroyWindow(h);
             return 0;
         }
         if (LOWORD(wp) == IDCANCEL) {
             g_prompt_ok = 0;
             g_modal_done = 1;
+            restore_main_window();
             DestroyWindow(h);
             return 0;
         }
@@ -643,6 +727,7 @@ static LRESULT CALLBACK PromptProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_CLOSE:
         g_prompt_ok = 0;
         g_modal_done = 1;
+        restore_main_window();
         DestroyWindow(h);
         return 0;
     }
@@ -701,7 +786,7 @@ static int prompt_run(const wchar_t *title, const wchar_t *label,
             DispatchMessageW(&m);
         }
     }
-    EnableWindow(g_hMain, TRUE);
+    restore_main_window();
     return g_prompt_ok && g_prompt_init[0] != 0;
 }
 
@@ -730,11 +815,13 @@ static LRESULT CALLBACK OptProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             g_opt_noaslr = IsDlgButtonChecked(h, IDC_O_NOASLR) == BST_CHECKED;
             g_opt_onramadv = IsDlgButtonChecked(h, IDC_O_ONRAMADV) == BST_CHECKED;
             g_modal_done = 1;
+            restore_main_window();
             DestroyWindow(h);
             return 0;
         }
         if (LOWORD(wp) == IDCANCEL) {
             g_modal_done = 1;
+            restore_main_window();
             DestroyWindow(h);
             return 0;
         }
@@ -749,6 +836,7 @@ static LRESULT CALLBACK OptProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         break;
     case WM_CLOSE:
         g_modal_done = 1;
+        restore_main_window();
         DestroyWindow(h);
         return 0;
     }
@@ -838,7 +926,7 @@ static void open_options(void) {
         TranslateMessage(&m);
         DispatchMessageW(&m);
     }
-    EnableWindow(g_hMain, TRUE);
+    restore_main_window();
 }
 
 /* ---- pack ---- */
@@ -918,18 +1006,19 @@ static void do_pack(void) {
     if (g_opt_onramadv) {
         /* ONRAMADV: the main EXE becomes the outer PE with the runtime
          * injected (TLS callback -> in-memory VFS -> original EP in-process).
-         * No loader, no 7z archive. 32-bit main EXE only. */
-        if (machine != 0x014c) {
-            DeleteFileW(mfn);
-            MessageBoxW(g_hMain, S(S_WARN_ONRAMADV64), L"7zBox", MB_ICONWARNING);
-            return;
-        }
-        wchar_t rtp[MAX_PATH], rtf[MAX_PATH];
-        GetTempPathW(MAX_PATH, rtp);
-        swprintf(rtf, MAX_PATH, L"%ls7zbox_rt2.dll", rtp);
-        if (!extract_rcdata_to(80, rtf)) {
+         * No loader, no 7z archive. PE32 and PE32+ both supported. */
+        if (machine != 0x014c && machine != 0x8664) {
             DeleteFileW(mfn);
             MessageBoxW(g_hMain, S(S_WARN_LOADER), L"7zBox", MB_ICONWARNING);
+            return;
+        }
+        int rtid = (machine == 0x014c) ? 80 : 81; /* rt2 x86 / x64 */
+        wchar_t rtp[MAX_PATH], rtf[MAX_PATH];
+        GetTempPathW(MAX_PATH, rtp);
+        swprintf(rtf, MAX_PATH, L"%ls7zbox_rt2_%d.dll", rtp, rtid);
+        if (!extract_rcdata_to(rtid, rtf)) {
+            DeleteFileW(mfn);
+            MessageBoxW(g_hMain, S(S_WARN_ONRAMADV64), L"7zBox", MB_ICONWARNING);
             return;
         }
         argv[k++] = dup_a(L"--onramadv");
@@ -1084,6 +1173,7 @@ static void browse_main_exe(void) {
         set_text(g_hMainEdit, file);
         auto_output_for(file);
     }
+    restore_main_window();
 }
 
 static void browse_output(void) {
@@ -1107,6 +1197,7 @@ static void browse_output(void) {
     ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST;
     if (GetSaveFileNameW(&ofn))
         set_text(g_hOutEdit, file);
+    restore_main_window();
 }
 
 /* ---- ONRAMADV manual unpack ----
@@ -1128,6 +1219,14 @@ static void browse_output(void) {
  *            which decompresses to a 7ZBA archive.
  * Table entries are 16 bytes: name_off u32, name_len u32, data_off u32,
  * data_size u32 (name_len in bytes).
+ *
+ * Since container format v1 the packer also appends, after the archive:
+ *   - a NUL-terminated ASCII marker (OAP_MARKER_TEXT) naming the upstream
+ *     repository, and
+ *   - a '7ZPY' blob: magic + len(u32) + UTF-8 bytes of unpack_onramadv.py,
+ *     the Python unpacker itself. Extraction writes it to
+ *     <outdir>\unpack_onramadv.py so a recipient can recover the tool from
+ *     the container alone.
  *
  * The magic 0x315A4243 also occurs as a code immediate in the runtime, so a
  * raw scan gives false hits; we validate each candidate by checking that
@@ -1216,13 +1315,21 @@ static int find_archive(const unsigned char *sect, uint64_t ssize,
                         uint64_t imagebase, uint32_t vaddr,
                         uint64_t *pOff, uint64_t *pSize) {
     uint64_t sect_va = imagebase + vaddr; /* VA where .7zrt starts */
-    /* Pass 1: g_cfg. */
+    /* Pass 1: g_cfg (CZB1 = PE32 layout, CZB2 = PE32+ layout). */
+#define ZBOX_CFG_MAGIC64 0x325A4243u
     for (uint64_t p = 0; p + 12 <= ssize; p++) {
-        if (rd32(sect + p) != ZBOX_CFG_MAGIC) continue;
-        uint32_t arch_va = rd32(sect + p + 4);
-        uint32_t arch_size = rd32(sect + p + 8);
+        uint32_t magic = rd32(sect + p);
+        uint64_t arch_va = 0;
+        uint32_t arch_size = 0;
+        if (magic == ZBOX_CFG_MAGIC) {
+            arch_va = rd32(sect + p + 4);
+            arch_size = rd32(sect + p + 8);
+        } else if (magic == ZBOX_CFG_MAGIC64 && p + 16 <= ssize) {
+            arch_size = rd32(sect + p + 4);
+            arch_va = rd64(sect + p + 8);
+        } else continue;
         if (arch_size == 0 || arch_va < sect_va) continue;
-        uint64_t off = (uint64_t)arch_va - sect_va;
+        uint64_t off = arch_va - sect_va;
         if (off + arch_size > ssize) continue;
         if (!archive_magic_ok(sect, ssize, off)) continue;
         *pOff = off;
@@ -1361,6 +1468,18 @@ static int unpack_container_w(const wchar_t *container, const wchar_t *outdir) {
         free(img);
         return 1;
     }
+    /* Self-description marker (NUL-terminated ASCII, added by the packer). */
+    {
+        const char *mk = OAP_MARKER_TEXT;
+        size_t mkl = strlen(mk);
+        for (uint64_t p = 0; p + mkl <= rawSize; p++) {
+            if (memcmp(sect + p, mk, mkl) == 0) {
+                printf("Marker  : %s\n", sect + p);
+                break;
+            }
+        }
+    }
+
     const unsigned char *a = sect + aOff;
     uint64_t asize = aSize;
     unsigned char *decomp = NULL;
@@ -1418,6 +1537,30 @@ static int unpack_container_w(const wchar_t *container, const wchar_t *outdir) {
         printf("Done: %ld file(s) written to ", n);
         print_w(outdir);
         printf("\n");
+    }
+
+    /* Embedded unpacker: '7ZPY' + len(u32) + UTF-8 bytes of
+     * unpack_onramadv.py. First structurally valid hit wins (the blob's own
+     * payload contains the literal '7ZPY' too, but it sits after the real
+     * magic). */
+    for (uint64_t p = 0; p + 8 <= rawSize; p++) {
+        if (memcmp(sect + p, "7ZPY", 4) != 0) continue;
+        uint32_t pyLen = rd32(sect + p + 4);
+        if (pyLen == 0 || pyLen > 4u * 1024u * 1024u || p + 8 + pyLen > rawSize) continue;
+        wchar_t upath[MAX_PATH * 4];
+        _snwprintf(upath, MAX_PATH * 4, L"%s\\unpack_onramadv.py", outdir);
+        upath[MAX_PATH * 4 - 1] = 0;
+        FILE *fp = _wfopen(upath, L"wb");
+        if (!fp) {
+            printf("  FAILED to write embedded unpacker (err=%lu)\n", GetLastError());
+        } else {
+            fwrite(sect + p + 8, 1, pyLen, fp);
+            fclose(fp);
+            printf("  ");
+            print_w(upath);
+            printf(" (%u bytes, embedded unpacker)\n", (unsigned)pyLen);
+        }
+        break;
     }
     free(decomp);
     free(img);
@@ -1629,28 +1772,50 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         int rc = (int)(intptr_t)wp;
         g_busy = 0;
         EnableWindow(g_hPack, TRUE);
+        /* Switch to the log tab so failures are visible without hunting. */
+        if (g_hTab) {
+            TabCtrl_SetCurSel(g_hTab, 1);
+            show_page(0);
+        }
         /* Read the captured output file and append it to the log. */
         wchar_t logp[MAX_PATH];
         a2w(logp, MAX_PATH, g_logpath);
         FILE *fp = _wfopen(logp, L"rb");
+        wchar_t hdr[160];
+        swprintf(hdr, 160, L"\r\n--- %s (exit %d) ---\r\n",
+                 rc == 0 ? L"OK" : L"FAILED", rc);
+        log_append(hdr);
         if (fp) {
-            char abuf[1024 * 16];
-            wchar_t buf[1024 * 16];
+            /* Read up to 64 KiB so large packer traces are not silently dropped. */
+            char abuf[1024 * 64];
+            wchar_t buf[1024 * 64];
             size_t got = fread(abuf, 1, sizeof abuf - 1, fp);
             abuf[got] = 0;
             fclose(fp);
             if (got) {
-                /* The packer writes ANSI (ACP) bytes; convert for display. */
-                MultiByteToWideChar(CP_ACP, 0, abuf, (int)got, buf,
-                                    (int)(sizeof buf / sizeof buf[0]) - 1);
-                wchar_t hdr[128];
-                swprintf(hdr, 128, L"\r\n--- %s (exit %d) ---\r\n",
-                         rc == 0 ? L"OK" : L"FAILED", rc);
-                log_append(hdr);
+                /* Child may write UTF-8 (our breadcrumbs) or ACP (CRT printf).
+                 * Try UTF-8 first; fall back to ACP. */
+                int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
+                                            abuf, (int)got, buf,
+                                            (int)(sizeof buf / sizeof buf[0]) - 1);
+                if (n <= 0)
+                    n = MultiByteToWideChar(CP_ACP, 0, abuf, (int)got, buf,
+                                            (int)(sizeof buf / sizeof buf[0]) - 1);
+                if (n < 0) n = 0;
+                buf[n] = 0;
                 log_append(buf);
+                if (got == sizeof abuf - 1)
+                    log_append(L"\r\n… (log truncated)\r\n");
+            } else if (rc != 0) {
+                log_append(L"(packer produced no output — see child exit code)\r\n");
             }
+        } else {
+            wchar_t miss[MAX_PATH + 64];
+            swprintf(miss, MAX_PATH + 64,
+                     L"(cannot open capture log: %s)\r\n", logp);
+            log_append(miss);
         }
-        /* Keep the log file for debugging (named ..._keep.txt). */
+        /* Keep the log file for debugging (named ..._keep). */
         {
             wchar_t keep[MAX_PATH];
             swprintf(keep, MAX_PATH, L"%s_keep", logp);
@@ -1668,6 +1833,54 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
 }
 
 /* ---- entry point ---- */
+
+/* Re-bind CRT stdin/stdout/stderr to the OS standard handles. Required when
+ * this -mwindows EXE is launched as a packer child with STARTF_USESTDHANDLES:
+ * without this, printf/fprintf silently discard output and the GUI log is
+ * empty even though packing failed. */
+static void gui_cli_bind_stdio(void) {
+    HANDLE ho = GetStdHandle(STD_OUTPUT_HANDLE);
+    HANDLE he = GetStdHandle(STD_ERROR_HANDLE);
+    HANDLE hi = GetStdHandle(STD_INPUT_HANDLE);
+    int fd_out = -1;
+
+    if (ho != NULL && ho != INVALID_HANDLE_VALUE) {
+        HANDLE dup = INVALID_HANDLE_VALUE;
+        if (DuplicateHandle(GetCurrentProcess(), ho, GetCurrentProcess(), &dup,
+                            0, FALSE, DUPLICATE_SAME_ACCESS)) {
+            fd_out = _open_osfhandle((intptr_t)dup, _O_APPEND | _O_WRONLY);
+        } else {
+            fd_out = _open_osfhandle((intptr_t)ho, _O_APPEND | _O_WRONLY);
+        }
+        if (fd_out >= 0) _dup2(fd_out, 1);
+    }
+    if (he != NULL && he != INVALID_HANDLE_VALUE) {
+        if (he == ho) {
+            _dup2(1, 2);
+        } else {
+            HANDLE dup = INVALID_HANDLE_VALUE;
+            int fd = -1;
+            if (DuplicateHandle(GetCurrentProcess(), he, GetCurrentProcess(), &dup,
+                                0, FALSE, DUPLICATE_SAME_ACCESS))
+                fd = _open_osfhandle((intptr_t)dup, _O_APPEND | _O_WRONLY);
+            else
+                fd = _open_osfhandle((intptr_t)he, _O_APPEND | _O_WRONLY);
+            if (fd >= 0) _dup2(fd, 2);
+        }
+    }
+    if (hi != NULL && hi != INVALID_HANDLE_VALUE) {
+        HANDLE dup = INVALID_HANDLE_VALUE;
+        int fd = -1;
+        if (DuplicateHandle(GetCurrentProcess(), hi, GetCurrentProcess(), &dup,
+                            0, FALSE, DUPLICATE_SAME_ACCESS))
+            fd = _open_osfhandle((intptr_t)dup, _O_RDONLY);
+        else
+            fd = _open_osfhandle((intptr_t)hi, _O_RDONLY);
+        if (fd >= 0) _dup2(fd, 0);
+    }
+    setvbuf(stdout, NULL, _IONBF, 0);
+    setvbuf(stderr, NULL, _IONBF, 0);
+}
 
 int WINAPI WinMain(HINSTANCE hinst, HINSTANCE prev, LPSTR cmd, int show) {
     (void)prev;
@@ -1687,15 +1900,24 @@ int WINAPI WinMain(HINSTANCE hinst, HINSTANCE prev, LPSTR cmd, int show) {
                 LocalFree(wargv);
                 return rc;
             }
+            /* -mwindows EXEs do not attach CRT stdio to STARTUPINFO handles
+             * unless we re-bind them; without this the GUI child writes
+             * nothing and the 記錄 tab stays blank on failure. */
+            gui_cli_bind_stdio();
             setup_embedded_7z();
             int is_pack = (wargc > 1 && _wcsicmp(wargv[1], L"pack") == 0);
-            int has_loader = 0;
-            for (int i = 2; i < wargc; i++)
+            int has_loader = 0, has_onramadv = 0;
+            for (int i = 2; i < wargc; i++) {
                 if (_wcsicmp(wargv[i], L"--loader") == 0) has_loader = 1;
+                if (_wcsicmp(wargv[i], L"--onramadv") == 0 ||
+                    _wcsicmp(wargv[i], L"--onramadv-runtime") == 0)
+                    has_onramadv = 1;
+            }
             wchar_t eldr[MAX_PATH];
             eldr[0] = 0;
             int extra = 0;
-            if (is_pack && !has_loader && wargc > 2) {
+            /* ONRAMADV does not use the external loader; do not auto-inject one. */
+            if (is_pack && !has_loader && !has_onramadv && wargc > 2) {
                 char ma[1024];
                 w2a(ma, sizeof ma, wargv[2]);
                 int mc = pe_machine(ma);
